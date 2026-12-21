@@ -23,6 +23,7 @@ from flexgate.config_ui import (
     draft_save,
     provider_models,
     provider_test,
+    ui_save,
 )
 from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
@@ -258,6 +259,7 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
         Route("/config/api/draft", draft_save, methods=["POST"]),
         Route("/config/api/apply", draft_apply, methods=["POST"]),
         Route("/config/api/discard", draft_discard, methods=["POST"]),
+        Route("/config/api/ui", ui_save, methods=["POST"]),
         # Catch-all last: structured, reasoned errors for anything unsupported.
         Route(
             "/{path:path}",

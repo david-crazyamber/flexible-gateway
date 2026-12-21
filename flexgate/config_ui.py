@@ -76,9 +76,28 @@ def _read_draft(config_path: str) -> tuple[dict | None, list | None]:
     return providers, routes
 
 
-def _remove_draft(config_path: str) -> None:
-    for draft_path in _draft_paths(config_path):
-        _unlink(draft_path)
+def _remove_draft(config_path: str, scope: str = "all") -> None:
+    providers_path, routes_path = _draft_paths(config_path)
+    if scope in ("all", "providers"):
+        _unlink(providers_path)
+    if scope in ("all", "routes"):
+        _unlink(routes_path)
+
+
+def _ui_path(config_path: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(config_path)), "config.ui.json")
+
+
+def _read_ui(config_path: str) -> dict:
+    path = _ui_path(config_path)
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def _atomic_text(path: str, text: str) -> None:
@@ -112,6 +131,7 @@ async def config_load(request: Request) -> JSONResponse:
         "path": path,
         "has_draft": has_draft,
         "current_version": CURRENT_CONFIG_VERSION,
+        "ui": _read_ui(path),
     })
 
 
@@ -320,9 +340,38 @@ async def draft_discard(request: Request):
     path = _config_path(request)
     if not path:
         return _fail("server was started without a config path", 500)
-    await _json_request(request)
-    _remove_draft(path)
+    body, err = await _json_request(request)
+    if err:
+        return err
+    scope = body.get("scope") or "all" if isinstance(body, dict) else "all"
+    if scope not in ("all", "providers", "routes"):
+        return _fail("scope must be 'all', 'providers' or 'routes'")
+    _remove_draft(path, scope)
     return JSONResponse({"ok": True})
+
+
+async def ui_save(request: Request):
+    path = _config_path(request)
+    if not path:
+        return _fail("server was started without a config path", 500)
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    ui = _read_ui(path)
+    if "palette_width" in body:
+        width = body.get("palette_width")
+        if isinstance(width, bool) or not isinstance(width, (int, float)):
+            return _fail("'palette_width' must be a number")
+        if width < 120 or width > 2000:
+            return _fail("'palette_width' must be between 120 and 2000")
+        ui["palette_width"] = int(round(width))
+    try:
+        _atomic_text(_ui_path(path), json.dumps(ui, ensure_ascii=False, indent=2))
+    except Exception as exc:
+        return _fail(f"failed to save ui preferences: {exc}", 500)
+    return JSONResponse({"ok": True, "ui": ui})
 
 
 def _unlink(path: str) -> None:
@@ -340,21 +389,25 @@ INDEX_HTML = """<!doctype html>
 <title>flexgate 配置</title>
 <style>
 :root{--bg:#f6f7f9;--card:#fff;--fg:#1f2328;--dim:#6b7280;--line:#e5e7eb;
---accent:#2563eb;--ok:#0f9d58;--bad:#d93025;--off:#fdecea;--chip:#eef2ff}
+--accent:#2563eb;--ok:#0f9d58;--bad:#d93025;--off:#fdecea;--chip:#eef2ff;
+--tab-bg:#e4e9ef}
 @media (prefers-color-scheme:dark){:root{--bg:#111417;--card:#1a1e23;--fg:#e6e8eb;
 --dim:#9aa4af;--line:#2c3238;--accent:#4f8ff7;--ok:#34c759;--bad:#ff6b6b;
---off:#3a1f1f;--chip:#1e2a3a}}
+--off:#3a1f1f;--chip:#1e2a3a;--tab-bg:#2b323a}}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.5 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
 background:var(--bg);color:var(--fg)}
-header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;
-padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line)}
-header h1{font-size:16px;margin:0;font-weight:600}
-header .spacer,button.spacer{flex:1}
-nav{display:flex;gap:4px}
-.tab{padding:5px 14px;border:1px solid transparent;border-radius:8px;
-background:none;color:var(--dim);cursor:pointer;font:inherit}
-.tab.active{background:var(--chip);border-color:var(--accent);color:var(--fg);font-weight:600}
+header{position:sticky;top:0;z-index:5;display:grid;grid-template-columns:1fr auto 1fr;
+align-items:center;gap:12px;padding:12px 20px;background:var(--card);
+border-bottom:1px solid var(--line)}
+header h1{font-size:16px;margin:0;font-weight:600;justify-self:start}
+#status{justify-self:end;text-align:right}
+nav{display:flex;gap:10px;justify-self:center}
+.tab{width:160px;padding:9px 24px;border:1px solid var(--line);border-radius:10px;
+background:var(--tab-bg);color:var(--fg);cursor:pointer;font:inherit;font-size:15px;
+font-weight:600;text-align:center}
+.tab:hover{border-color:var(--accent)}
+.tab.active{background:var(--accent);border-color:var(--accent);color:#fff}
 main{padding:16px 20px 80px;width:100%}
 button{font:inherit;padding:6px 12px;border:1px solid var(--line);border-radius:8px;
 background:var(--card);color:var(--fg);cursor:pointer}
@@ -397,9 +450,13 @@ dialog label{display:block;margin:10px 0 2px;color:var(--dim);font-size:12px}
 dialog .field{display:flex;gap:8px;align-items:center;margin-top:14px}
 dialog input[type=text],dialog select{width:100%}
 .frow{display:flex;gap:8px;margin-top:16px;justify-content:flex-end}
-.cv-wrap{display:flex;gap:12px;height:calc(100vh - 170px);min-height:520px}
+.cv-wrap{display:flex;gap:0;height:calc(100vh - 170px);min-height:520px}
 #palette{width:230px;flex:none;background:var(--card);border:1px solid var(--line);
 border-radius:12px;padding:10px;overflow:auto}
+#pal-splitter{flex:none;width:12px;cursor:col-resize;position:relative;touch-action:none}
+#pal-splitter::after{content:"";position:absolute;left:5px;top:0;bottom:0;width:2px;
+border-radius:1px;background:var(--line)}
+#pal-splitter:hover::after,#pal-splitter.dragging::after{background:var(--accent)}
 .palette-title{font-weight:600;font-size:13px;margin-bottom:8px}
 .pgroup{margin-bottom:10px}
 .pgroup-title{font-size:12px;color:var(--dim);margin:4px 0}
@@ -410,9 +467,12 @@ background:var(--chip);cursor:grab;font-size:12px;font-family:ui-monospace,Menlo
 border:1px solid var(--line);border-radius:12px;cursor:grab;
 background-image:radial-gradient(var(--line) 1px,transparent 1px);background-size:20px 20px}
 #canvas.panning{cursor:grabbing}
-.cv-toolbar{position:absolute;top:8px;left:8px;right:8px;z-index:3;display:flex;gap:8px;
-align-items:center;background:var(--card);border:1px solid var(--line);border-radius:8px;
-padding:4px 8px;font-size:12px}
+.cv-toolbar{position:absolute;top:8px;left:8px;right:8px;z-index:3;display:flex;gap:10px;
+align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);
+border-radius:8px;padding:4px 8px;font-size:12px}
+.cv-group{display:flex;align-items:center;gap:6px}
+.cv-group.view{padding-left:10px;border-left:1px solid var(--line)}
+#cv-hint{margin-left:auto;flex:1 1 220px;min-width:0;text-align:right;color:var(--dim);font-size:11px}
 #world{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0}
 #edges{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;z-index:1;pointer-events:none}
 #edges .edge{fill:none;stroke:var(--accent);stroke-width:2;opacity:.75}
@@ -449,13 +509,12 @@ position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair
     <button class="tab" data-tab="routes">路由</button>
   </nav>
   <span id="status"></span>
-  <span class="spacer"></span>
-  <button id="discard">放弃草稿</button>
 </header>
 <main>
   <section id="tab-providers">
     <div class="toolbar">
       <button id="add-provider">＋ 添加 provider</button>
+      <button id="discard-providers">放弃草稿</button>
       <button id="apply-providers" class="primary">应用 Provider</button>
     </div>
     <div id="providers"></div>
@@ -466,18 +525,23 @@ position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair
         <div class="palette-title">模型列表 <span class="dim">（拖到画布）</span></div>
         <div id="palette-list"></div>
       </aside>
+      <div id="pal-splitter" title="拖动调整模型列表宽度"></div>
       <div id="canvas">
         <div class="cv-toolbar">
-          <button id="add-route" type="button">＋ 添加路由</button>
-          <button id="auto-layout" type="button">自动布局</button>
-          <button id="global-test" type="button">全局测试</button>
-          <button id="apply-routes" type="button" class="primary">应用路由</button>
-          <span class="dim" id="cv-hint">拖动节点、平移空白处；滚轮缩放；从路由右侧圆点拖到模型卡片连线；点线可断开</span>
-          <span class="spacer"></span>
-          <button id="z-out" type="button" class="tiny">−</button>
-          <span id="z-val" class="dim">100%</span>
-          <button id="z-in" type="button" class="tiny">＋</button>
-          <button id="z-reset" type="button" class="tiny">重置视图</button>
+          <div class="cv-group">
+            <button id="add-route" type="button">＋ 添加路由</button>
+            <button id="auto-layout" type="button">自动布局</button>
+            <button id="global-test" type="button">全局测试</button>
+            <button id="apply-routes" type="button" class="primary">应用路由</button>
+            <button id="discard-routes" type="button">放弃草稿</button>
+          </div>
+          <div class="cv-group view">
+            <button id="z-out" type="button" class="tiny">−</button>
+            <span id="z-val" class="dim">100%</span>
+            <button id="z-in" type="button" class="tiny">＋</button>
+            <button id="z-reset" type="button" class="tiny">重置视图</button>
+          </div>
+          <span id="cv-hint">拖动节点、平移空白处；滚轮缩放；从路由右侧圆点拖到模型卡片连线；点线可断开</span>
         </div>
         <div id="world">
           <svg id="edges"><g id="edges-g"></g><path id="temp-edge"></path></svg>
@@ -901,6 +965,33 @@ $('#canvas').addEventListener('wheel', e => {
 $('#z-in').onclick = () => zoomBy(1.2);
 $('#z-out').onclick = () => zoomBy(1 / 1.2);
 $('#z-reset').onclick = () => { state.view = {pan: {x: 40, y: 20}, zoom: 1}; applyView(); };
+(function(){
+  const sp = $('#pal-splitter'), pal = $('#palette');
+  if (!sp || !pal) return;
+  let drag = null;
+  sp.addEventListener('pointerdown', e => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    sp.setPointerCapture(e.pointerId);
+    sp.classList.add('dragging');
+    drag = {x: e.clientX, w: pal.getBoundingClientRect().width};
+  });
+  sp.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const max = Math.max(260, window.innerWidth - 380);
+    pal.style.width = Math.min(max, Math.max(140, drag.w + e.clientX - drag.x)) + 'px';
+  });
+  const end = () => {
+    if (!drag) return;
+    drag = null; sp.classList.remove('dragging');
+    const width = Math.round(pal.getBoundingClientRect().width);
+    api('/config/api/ui', {palette_width: width}).then(r => {
+      if (!r.ok) showStatus('布局保存失败：' + (r.error || ''), true);
+    });
+  };
+  sp.addEventListener('pointerup', end);
+  sp.addEventListener('pointercancel', end);
+})();
 function modelCardHeight(m){
   let h = 78;
   const res = state.epResults[m.id];
@@ -1262,10 +1353,17 @@ function buildRoutes(quiet){
   }
   return out;
 }
+function applyUi(ui){
+  const w = ui && ui.palette_width;
+  if (typeof w !== 'number') return;
+  const max = Math.max(260, window.innerWidth - 380);
+  $('#palette').style.width = Math.min(max, Math.max(120, w)) + 'px';
+}
 async function reload(){
   const data = await api('/config/api/load');
   if (!data.ok){ showStatus('加载失败：' + (data.error || ''), true); return false; }
   state.raw = data.config || {};
+  applyUi(data.ui);
   normalize(); renderAll();
   return data;
 }
@@ -1291,14 +1389,20 @@ async function applyRoutes(){
 }
 $('#apply-providers').onclick = applyProviders;
 $('#apply-routes').onclick = applyRoutes;
-$('#discard').onclick = async () => {
-  if (!confirm('放弃草稿，恢复为当前 config.yaml 的内容？')) return;
+async function discardDraft(scope){
+  const label = scope === 'providers' ? 'Provider' : '路由';
+  if (!confirm(`放弃${label}草稿，恢复为当前 config.yaml 的内容？`)) return;
+  if (!(await flushDraft())) return;
   clearTimeout(draftTimer); draftTimer = null;
-  const r = await api('/config/api/discard', {});
+  if (scope === 'providers') state.dirtyProviders = false;
+  else state.dirtyRoutes = false;
+  const r = await api('/config/api/discard', {scope});
   if (!r.ok){ showStatus('放弃失败：' + (r.error || ''), true); return; }
   await reload();
-  showStatus('已放弃草稿');
-};
+  showStatus(`已放弃${label}草稿`);
+}
+$('#discard-providers').onclick = () => discardDraft('providers');
+$('#discard-routes').onclick = () => discardDraft('routes');
 
 /* ---------- boot ---------- */
 document.querySelectorAll('.tab').forEach(tab => tab.onclick = () => {

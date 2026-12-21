@@ -298,10 +298,39 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         await self.client.post(
             "/config/api/draft", json={"providers": providers, "routes": routes}
         )
+        resp = await self.client.post("/config/api/discard", json={"scope": "providers"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(os.path.exists(self._draft_files()[0]))
+        self.assertTrue(os.path.exists(self._draft_files()[1]))
+        cfg = (await self.client.get("/config/api/load")).json()["config"]
+        self.assertNotIn("p3", cfg["providers"])
+        self.assertEqual(cfg["routes"][1]["strategy"], "round_robin")
+
         resp = await self.client.post("/config/api/discard", json={})
         self.assertEqual(resp.status_code, 200)
         self.assertFalse(any(os.path.exists(p) for p in self._draft_files()))
         self.assertNotIn("p3", (await self.client.get("/config/api/load")).json()["config"]["providers"])
+        self.assertEqual(
+            (await self.client.get("/config/api/load")).json()["config"]["routes"][1].get("strategy", "auto"),
+            "auto",
+        )
+
+    async def test_ui_preferences_persist(self):
+        initial = await self.client.get("/config/api/load")
+        self.assertEqual(initial.json()["ui"], {})
+
+        resp = await self.client.post("/config/api/ui", json={"palette_width": 420})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertTrue(
+            os.path.exists(os.path.join(self.dir.name, "config.ui.json"))
+        )
+        loaded = await self.client.get("/config/api/load")
+        self.assertEqual(loaded.json()["ui"]["palette_width"], 420)
+
+        bad = await self.client.post("/config/api/ui", json={"palette_width": 50})
+        self.assertEqual(bad.status_code, 400)
+        loaded = await self.client.get("/config/api/load")
+        self.assertEqual(loaded.json()["ui"]["palette_width"], 420)
 
     async def test_post_requires_json_content_type(self):
         resp = await self.client.post(
