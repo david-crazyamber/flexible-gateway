@@ -334,14 +334,14 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.candidate_indices, [1, 0, 2])
         self.assertIn("skipped-low5h:#3", plan.reason)
 
-        # 2. Sticky session previously on ywj (#2): in weak mode, once ywj drops below 10%,
-        # yields to Ready key tmy (#1).
+        # 2. Sticky session previously on ywj (#2): low 5h is not exhausted, so
+        # weak sticky keeps using it instead of abandoning leftover quota.
         turn1 = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "existing conv"}]}
         h1 = extract_prefix_hashes(turn1)
         sched.prefix_cache.record("minimax", h1, key_index=2, now=mono(), ttl=3600.0, max_entries=64)
         plan_weak = sched.plan_candidates(prov, turn1, route)
-        self.assertEqual(plan_weak.candidate_indices[0], 1)
-        self.assertIn("low5h", plan_weak.reason)
+        self.assertEqual(plan_weak.candidate_indices[0], 2)
+        self.assertEqual(plan_weak.reason, "prefix-weak(key#3)")
 
         # 3. In strict mode, existing sticky conversation stays on ywj (#2), while brand new task still switches to tmy (#1).
         prov.scheduling.prefix_sticky = "strict"
@@ -1025,15 +1025,16 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.candidates[0].binding, ("minimax", "deepseek-flash", 1))
         self.assertIn("skipped-low5h:1", plan.reason)
 
-        # Sticky weak session previously on minimax#3 yields to Ready same-model minimax#2
+        # Sticky weak session on minimax#3 keeps its target at low (but not zero) 5h
         h = extract_prefix_hashes(body)
         sched.prefix_cache.record(
             "pool:^pro-model$", h, key_index=2, now=mono(), ttl=3600.0, max_entries=64,
             target_provider="minimax", target_model="deepseek-flash",
         )
         plan2 = sched.plan_pool_candidates("pool:^pro-model$", targets, body, route.scheduling)
-        self.assertEqual(plan2.candidates[0].binding, ("minimax", "deepseek-flash", 1))
-        self.assertIn("low5h", plan2.reason)
+        self.assertEqual(plan2.candidates[0].binding, ("minimax", "deepseek-flash", 2))
+        self.assertIn("pool-weak", plan2.reason)
+        self.assertNotIn("yield", plan2.reason)
 
 
 if __name__ == "__main__":

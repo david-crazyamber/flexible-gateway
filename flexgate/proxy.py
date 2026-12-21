@@ -106,23 +106,21 @@ FALLBACK_STATUSES = {401, 402, 403, 429, 500, 502, 503, 529}
 _round_robin_cursors: dict[str, int] = {}
 
 
-def _apply_pool_strategy(scheduler, sched_cfg, plan, route, targets) -> None:
-    """Reorder the first-attempt candidates per the route's ``strategy``.
+def _pool_candidate_available(scheduler, sched_cfg, cand) -> bool:
+    state = scheduler.state_for(cand.provider, cand.entry)
+    return scheduler._score_key(cand.provider, cand.entry, state, sched_cfg)[0]
 
-    Only currently usable (non-cooling, non-exhausted) candidates are permuted;
-    cooling fallbacks keep their place at the tail so a strategy can never send
-    traffic to a key the quota scheduler already ruled out.
-    """
-    if route.strategy == "auto" or len(plan.candidates) < 2:
-        return
+
+def _strategy_order(scheduler, sched_cfg, candidates, route, targets, *, advance):
+    """Order usable candidates per ``route.strategy``; unusable ones go last."""
+    if route.strategy == "auto" or len(candidates) < 2:
+        return list(candidates)
     usable: list = []
     tail: list = []
-    for cand in plan.candidates:
-        state = scheduler.state_for(cand.provider, cand.entry)
-        available = scheduler._score_key(cand.provider, cand.entry, state, sched_cfg)[0]
-        (usable if available else tail).append(cand)
+    for cand in candidates:
+        (usable if _pool_candidate_available(scheduler, sched_cfg, cand) else tail).append(cand)
     if len(usable) < 2:
-        return
+        return usable + tail
     if route.strategy == "random":
         random.shuffle(usable)
     elif route.strategy == "failover":
@@ -130,10 +128,33 @@ def _apply_pool_strategy(scheduler, sched_cfg, plan, route, targets) -> None:
         usable.sort(key=lambda c: order.get((c.provider.name, c.model), len(order)))
     else:  # round_robin
         cursor = _round_robin_cursors.get(route.pattern.pattern, 0)
-        _round_robin_cursors[route.pattern.pattern] = cursor + 1
+        if advance:
+            _round_robin_cursors[route.pattern.pattern] = cursor + 1
         cursor %= len(usable)
         usable = usable[cursor:] + usable[:cursor]
-    plan.candidates = usable + tail
+    return usable + tail
+
+
+def _apply_pool_strategy(scheduler, sched_cfg, plan, route, targets) -> None:
+    """Pick the first-attempt target: sticky session first, strategy otherwise.
+
+    A session already bound to a usable target never moves because of the
+    route strategy (even at low remaining quota); the strategy only orders a
+    brand-new session or the reselect after the bound target became unusable.
+    """
+    matched = getattr(plan, "matched_binding", None)
+    if matched is not None:
+        bound = next((c for c in plan.candidates if c.binding == matched), None)
+        if bound is not None and _pool_candidate_available(scheduler, sched_cfg, bound):
+            rest = [c for c in plan.candidates if c.binding != bound.binding]
+            rest = _strategy_order(
+                scheduler, sched_cfg, rest, route, targets, advance=False,
+            )
+            plan.candidates = [bound] + rest
+            return
+    plan.candidates = _strategy_order(
+        scheduler, sched_cfg, plan.candidates, route, targets, advance=True,
+    )
 
 
 def _mask_key(key: str) -> str:
@@ -398,6 +419,10 @@ async def handle_pool_request(
     if not plan.candidates:
         all_pairs = [(p, k) for p, _, _ in targets for k in p.api_keys]
         msg = scheduler.exhaustion_message(f"Pool '{route.pattern.pattern}'", all_pairs)
+        logger.warning("%s — failing fast with HTTP 429", msg)
+        return _error_json("rate_limit_error", msg, 429)
+    if not any(_pool_candidate_available(scheduler, sched_cfg, c) for c in plan.candidates):
+        msg = f"Pool '{route.pattern.pattern}' has no available targets (all cooling down or exhausted)"
         logger.warning("%s — failing fast with HTTP 429", msg)
         return _error_json("rate_limit_error", msg, 429)
 

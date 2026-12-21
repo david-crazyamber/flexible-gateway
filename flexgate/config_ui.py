@@ -53,7 +53,7 @@ async def _json_request(request: Request):
 
 
 async def config_page(request: Request) -> HTMLResponse:
-    return HTMLResponse(INDEX_HTML)
+    return HTMLResponse(INDEX_HTML, headers={"Cache-Control": "no-store"})
 
 
 def _draft_paths(config_path: str) -> tuple[str, str]:
@@ -130,6 +130,7 @@ async def config_load(request: Request) -> JSONResponse:
         "config": raw,
         "path": path,
         "has_draft": has_draft,
+        "drafts": {"providers": providers is not None, "routes": routes is not None},
         "current_version": CURRENT_CONFIG_VERSION,
         "ui": _read_ui(path),
     })
@@ -350,6 +351,24 @@ async def draft_discard(request: Request):
     return JSONResponse({"ok": True})
 
 
+def _color_pref(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    color = value.get("color")
+    opacity = value.get("opacity")
+    if not isinstance(color, str) or len(color) != 7 or not color.startswith("#"):
+        return None
+    try:
+        int(color[1:], 16)
+    except ValueError:
+        return None
+    if isinstance(opacity, bool) or not isinstance(opacity, (int, float)):
+        return None
+    if opacity < 0 or opacity > 100:
+        return None
+    return {"color": color.lower(), "opacity": int(round(opacity))}
+
+
 async def ui_save(request: Request):
     path = _config_path(request)
     if not path:
@@ -367,6 +386,12 @@ async def ui_save(request: Request):
         if width < 120 or width > 2000:
             return _fail("'palette_width' must be between 120 and 2000")
         ui["palette_width"] = int(round(width))
+    for key in ("route_bg", "model_bg"):
+        if key in body:
+            pref = _color_pref(body.get(key))
+            if pref is None:
+                return _fail(f"'{key}' must be {{'color': '#rrggbb', 'opacity': 0-100}}")
+            ui[key] = pref
     try:
         _atomic_text(_ui_path(path), json.dumps(ui, ensure_ascii=False, indent=2))
     except Exception as exc:
@@ -390,43 +415,65 @@ INDEX_HTML = """<!doctype html>
 <style>
 :root{--bg:#f6f7f9;--card:#fff;--fg:#1f2328;--dim:#6b7280;--line:#e5e7eb;
 --accent:#2563eb;--ok:#0f9d58;--bad:#d93025;--off:#fdecea;--chip:#eef2ff;
---tab-bg:#e4e9ef}
+--tab-bg:#e4e9ef;--route-bg:rgba(250,204,21,.3);--model-bg:rgba(250,204,21,.3)}
 @media (prefers-color-scheme:dark){:root{--bg:#111417;--card:#1a1e23;--fg:#e6e8eb;
 --dim:#9aa4af;--line:#2c3238;--accent:#4f8ff7;--ok:#34c759;--bad:#ff6b6b;
 --off:#3a1f1f;--chip:#1e2a3a;--tab-bg:#2b323a}}
 *{box-sizing:border-box}
 body{margin:0;font:14px/1.5 -apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
 background:var(--bg);color:var(--fg)}
-header{position:sticky;top:0;z-index:5;display:grid;grid-template-columns:1fr auto 1fr;
-align-items:center;gap:12px;padding:12px 20px;background:var(--card);
-border-bottom:1px solid var(--line)}
-header h1{font-size:16px;margin:0;font-weight:600;justify-self:start}
-#status{justify-self:end;text-align:right}
-nav{display:flex;gap:10px;justify-self:center}
-.tab{width:160px;padding:9px 24px;border:1px solid var(--line);border-radius:10px;
-background:var(--tab-bg);color:var(--fg);cursor:pointer;font:inherit;font-size:15px;
-font-weight:600;text-align:center}
-.tab:hover{border-color:var(--accent)}
-.tab.active{background:var(--accent);border-color:var(--accent);color:#fff}
-main{padding:16px 20px 80px;width:100%}
+header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;
+padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line)}
+header h1{font-size:16px;margin:0;font-weight:600}
+#status{margin-left:auto;text-align:right}
+main{padding:12px 16px 16px;width:100%}
 button{font:inherit;padding:6px 12px;border:1px solid var(--line);border-radius:8px;
-background:var(--card);color:var(--fg);cursor:pointer}
-button:hover{border-color:var(--accent)}
+background:var(--card);color:var(--fg);cursor:pointer;transition:border-color .12s,background .12s,box-shadow .12s}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:not-allowed}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.primary:hover:not(:disabled){filter:brightness(1.05)}
 button.danger{color:var(--bad)}
 button.tiny{padding:2px 8px;line-height:1.2}
+@keyframes apply-breathe{
+  0%,100%{border-color:var(--accent);box-shadow:0 0 0 0 rgba(37,99,235,.55)}
+  50%{border-color:var(--accent);box-shadow:0 0 0 6px rgba(37,99,235,0)}
+}
+button.needs-apply{border-color:var(--accent);animation:apply-breathe 1.4s ease-in-out infinite}
+@media (prefers-reduced-motion:reduce){
+  button.needs-apply{animation:none;outline:2px solid var(--accent);outline-offset:1px}
+}
 input,select,textarea{font:inherit;padding:6px 9px;border:1px solid var(--line);border-radius:8px;
 background:var(--card);color:var(--fg)}
 textarea{width:100%;min-height:90px;resize:vertical;font-family:ui-monospace,Menlo,monospace;font-size:13px}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin:12px 0}
-.card-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+#providers{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(460px,100%),1fr));gap:14px;align-items:start}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;
+box-shadow:0 1px 3px rgba(0,0,0,.05)}
+.card-head{display:flex;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.card-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.card-head .spacer{flex:1}
 .card-head b{font-size:15px}
-.tag{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
-.kv{display:flex;gap:8px;align-items:baseline;margin:4px 0;flex-wrap:wrap}
-.kv .k{color:var(--dim);min-width:64px}
+.card-actions{display:flex;gap:6px;flex:none}
+.card-actions button{padding:4px 10px;font-size:13px}
+.tag{font-size:11px;color:var(--dim);border:1px solid var(--line);border-radius:999px;padding:2px 8px;white-space:nowrap}
+.pgrid{display:grid;grid-template-columns:88px minmax(0,1fr);column-gap:14px;row-gap:10px;align-items:start}
+.plabel{color:var(--dim);font-size:12px;text-align:right;line-height:26px;white-space:nowrap}
+.pval{min-width:0;line-height:26px;font-size:13px}
+.purl code{word-break:break-all}
+.pmeta{color:var(--dim);font-size:12px;margin-left:8px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;line-height:1.6}
 code{font-family:ui-monospace,Menlo,monospace;font-size:13px}
 .dim{color:var(--dim)}
-.chip{background:var(--chip);border-radius:6px;padding:1px 7px;font-size:12px;margin:1px}
+.chip{background:var(--chip);border:1px solid var(--line);border-radius:999px;padding:1px 8px;font-size:12px;line-height:1.6;white-space:nowrap}
+.testctl{display:flex;flex-wrap:wrap;gap:6px;align-items:center;line-height:1.4}
+.testctl .tpsel{flex:1 1 180px;min-width:150px;max-width:100%;padding:4px 8px;font-size:13px}
+.testctl button{padding:4px 10px;font-size:13px}
+.testres{display:grid;gap:5px;margin-top:8px}
+.tres{display:grid;grid-template-columns:minmax(70px,auto) minmax(0,1fr);gap:8px;align-items:baseline;
+background:var(--chip);border-radius:7px;padding:5px 9px;line-height:1.4}
+.tres .tres-model{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--dim);
+overflow-wrap:anywhere}
+.tres .res-ok,.tres .res-bad{margin-top:0}
 .targets{margin:6px 0}
 .trow{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px dashed var(--line)}
 .trow.off{background:var(--off);border-radius:6px;padding-left:6px;opacity:.75}
@@ -450,19 +497,42 @@ dialog label{display:block;margin:10px 0 2px;color:var(--dim);font-size:12px}
 dialog .field{display:flex;gap:8px;align-items:center;margin-top:14px}
 dialog input[type=text],dialog select{width:100%}
 .frow{display:flex;gap:8px;margin-top:16px;justify-content:flex-end}
-.cv-wrap{display:flex;gap:0;height:calc(100vh - 170px);min-height:520px}
+.cv-wrap{display:flex;gap:0;height:calc(100vh - 100px);min-height:520px}
 #palette{width:230px;flex:none;background:var(--card);border:1px solid var(--line);
-border-radius:12px;padding:10px;overflow:auto}
+border-radius:12px;padding:10px;overflow:hidden;display:flex;flex-direction:column}
 #pal-splitter{flex:none;width:12px;cursor:col-resize;position:relative;touch-action:none}
 #pal-splitter::after{content:"";position:absolute;left:5px;top:0;bottom:0;width:2px;
 border-radius:1px;background:var(--line)}
 #pal-splitter:hover::after,#pal-splitter.dragging::after{background:var(--accent)}
-.palette-title{font-weight:600;font-size:13px;margin-bottom:8px}
-.pgroup{margin-bottom:10px}
-.pgroup-title{font-size:12px;color:var(--dim);margin:4px 0}
-.pitem{padding:6px 8px;margin:4px 0;border:1px solid var(--line);border-radius:8px;
-background:var(--chip);cursor:grab;font-size:12px;font-family:ui-monospace,Menlo,monospace;word-break:break-all}
+.palette-head{flex:none;display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.palette-title{flex:1;min-width:0;font-weight:600;font-size:13px}
+#apply-providers{flex:none;padding:3px 8px;font-size:11px}
+#palette-list{flex:1;min-height:0;overflow:auto;padding-right:2px}
+.palette-footer{flex:none;padding-top:8px;margin-top:8px;border-top:1px solid var(--line)}
+#add-provider{width:100%;padding:6px 8px;font-size:12px;font-weight:600}
+.pgroup{margin-bottom:8px;padding:6px 7px;border:1px solid var(--line);border-radius:10px;
+background:var(--card)}
+.pgroup-head{display:flex;align-items:center;gap:4px;min-width:0}
+.pgroup-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+font-size:12px;font-weight:600}
+.pgroup-actions{display:flex;gap:3px;flex:none}
+.pgroup-meta{font-size:10px;color:var(--dim);margin:1px 0 5px;overflow:hidden;
+text-overflow:ellipsis;white-space:nowrap}
+.pmini{padding:1px 5px;font-size:10px;line-height:1.4;border-radius:5px}
+.pmini.danger{color:var(--bad)}
+.pitem-wrap{margin:4px 0}
+.pitem{display:flex;align-items:center;gap:4px;padding:4px 6px;border:1px solid var(--line);
+border-radius:8px;background:var(--chip);font-size:12px;font-family:ui-monospace,Menlo,monospace;
+cursor:grab;min-width:0}
+.pitem:hover{border-color:var(--accent)}
 .pitem:active{cursor:grabbing}
+.pitem-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pitem-err{font-size:10px;color:var(--bad);line-height:1.3;margin:2px 2px 0;
+overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;word-break:break-word}
+.pres{font-size:11px;flex:none}
+.pres-ok{color:var(--ok)}
+.pres-bad{color:var(--bad)}
+.ptest{flex:none;padding:1px 5px;font-size:10px;line-height:1.4;border-radius:5px}
 #canvas{position:relative;flex:1;overflow:hidden;background:var(--card);
 border:1px solid var(--line);border-radius:12px;cursor:grab;
 background-image:radial-gradient(var(--line) 1px,transparent 1px);background-size:20px 20px}
@@ -471,7 +541,15 @@ background-image:radial-gradient(var(--line) 1px,transparent 1px);background-siz
 align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);
 border-radius:8px;padding:4px 8px;font-size:12px}
 .cv-group{display:flex;align-items:center;gap:6px}
-.cv-group.view{padding-left:10px;border-left:1px solid var(--line)}
+.cv-group + .cv-group{padding-left:10px;border-left:1px solid var(--line)}
+.cv-float{position:absolute;top:50px;right:8px;z-index:3;display:flex;gap:6px;align-items:center}
+.cv-float button{font-size:11px;padding:3px 7px;background:var(--card);
+box-shadow:0 2px 6px rgba(0,0,0,.12)}
+.z-slider{display:flex;align-items:center;gap:6px;height:26px;padding:0 7px;
+background:var(--card);border:1px solid var(--line);border-radius:8px;
+box-shadow:0 2px 6px rgba(0,0,0,.12)}
+#z-slider{width:78px;margin:0;accent-color:var(--accent);cursor:pointer}
+#z-val{font-size:11px;min-width:34px;text-align:right}
 #cv-hint{margin-left:auto;flex:1 1 220px;min-width:0;text-align:right;color:var(--dim);font-size:11px}
 #world{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0}
 #edges{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;z-index:1;pointer-events:none}
@@ -483,9 +561,9 @@ border-radius:8px;padding:4px 8px;font-size:12px}
 #nodes{position:absolute;left:0;top:0;z-index:2}
 .cnode{position:absolute;background:var(--card);border:1px solid var(--line);border-radius:10px;
 box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:grab;user-select:none}
-.cnode.route{width:230px;padding:10px}
+.cnode.route{width:230px;padding:10px;background:var(--route-bg)}
 .cnode.route.linking{border-color:var(--accent);box-shadow:0 0 0 3px var(--chip)}
-.cnode.model{width:210px;padding:8px 10px}
+.cnode.model{width:210px;padding:8px 10px;background:var(--model-bg)}
 .cnode.model.off{background:var(--off);opacity:.75}
 .node-head{display:flex;align-items:center;gap:6px;margin-bottom:6px}
 .node-head b{font-size:12px;color:var(--dim);font-weight:600}
@@ -494,9 +572,30 @@ box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:grab;user-select:none}
 position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair}
 .port:hover{box-shadow:0 0 0 4px var(--chip)}
 .npattern{width:100%;font-family:ui-monospace,Menlo,monospace;font-size:13px;padding:4px 6px}
-.nstrategy{width:100%;font-size:12px;margin-top:6px;padding:4px 6px}
-.mname{font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all}
-.mprov{font-size:11px;color:var(--dim);margin-top:2px}
+.nstrategy-row{display:flex;gap:6px;align-items:center;margin-top:6px}
+.nstrategy{flex:1;min-width:0;font-size:12px;padding:4px 6px}
+.cv-group.help{margin-left:8px}
+.help-btn{padding:3px 8px;font-size:12px;border-radius:8px}
+.color-row{display:flex;align-items:center;gap:10px;margin-top:6px}
+.color-row input[type=color]{width:48px;height:30px;padding:2px}
+.color-row input[type=range]{flex:1;margin:0;accent-color:var(--accent)}
+.color-row span{width:42px;text-align:right;font-size:12px;color:var(--dim)}
+.mhead{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.mname{flex:1;min-width:0;font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all}
+.mconn{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+.mconn .sw{margin-left:auto}
+.mprov{display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0}
+.mprov-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dim)}
+.ord-btns{display:inline-flex;gap:3px;flex:none}
+.ord-btn{width:21px;height:21px;padding:0;border-radius:6px;font-size:12px;font-weight:700;line-height:19px;
+text-align:center;box-shadow:0 1px 2px rgba(0,0,0,.15)}
+.ord-btn.up{background:#16a34a;border-color:#15803d;color:#fff}
+.ord-btn.up:hover:not(:disabled){background:#15803d;border-color:#166534}
+.ord-btn.down{background:#ea580c;border-color:#c2410c;color:#fff}
+.ord-btn.down:hover:not(:disabled){background:#c2410c;border-color:#9a3412}
+.ord-btn:disabled{background:var(--tab-bg);border-color:var(--line);color:var(--dim);
+box-shadow:none;opacity:.55;cursor:not-allowed}
+.help-list p{margin:8px 0}
 .btn-x{border:none;background:none;padding:0 4px;color:var(--dim);font-size:14px;line-height:1}
 .btn-x:hover{color:var(--bad)}
 </style>
@@ -504,53 +603,72 @@ position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair
 <body>
 <header>
   <h1>flexgate 配置</h1>
-  <nav>
-    <button class="tab active" data-tab="providers">Providers</button>
-    <button class="tab" data-tab="routes">路由</button>
-  </nav>
   <span id="status"></span>
 </header>
 <main>
-  <section id="tab-providers">
-    <div class="toolbar">
-      <button id="add-provider">＋ 添加 provider</button>
-      <button id="discard-providers">放弃草稿</button>
-      <button id="apply-providers" class="primary">应用 Provider</button>
-    </div>
-    <div id="providers"></div>
-  </section>
-  <section id="tab-routes" hidden>
-    <div class="cv-wrap">
-      <aside id="palette">
-        <div class="palette-title">模型列表 <span class="dim">（拖到画布）</span></div>
-        <div id="palette-list"></div>
-      </aside>
-      <div id="pal-splitter" title="拖动调整模型列表宽度"></div>
-      <div id="canvas">
-        <div class="cv-toolbar">
-          <div class="cv-group">
-            <button id="add-route" type="button">＋ 添加路由</button>
-            <button id="auto-layout" type="button">自动布局</button>
-            <button id="global-test" type="button">全局测试</button>
-            <button id="apply-routes" type="button" class="primary">应用路由</button>
-            <button id="discard-routes" type="button">放弃草稿</button>
-          </div>
-          <div class="cv-group view">
-            <button id="z-out" type="button" class="tiny">−</button>
-            <span id="z-val" class="dim">100%</span>
-            <button id="z-in" type="button" class="tiny">＋</button>
-            <button id="z-reset" type="button" class="tiny">重置视图</button>
-          </div>
-          <span id="cv-hint">拖动节点、平移空白处；滚轮缩放；从路由右侧圆点拖到模型卡片连线；点线可断开</span>
+  <div class="cv-wrap">
+    <aside id="palette">
+      <div class="palette-head">
+        <div class="palette-title">Providers / 模型 <span class="dim">（拖到画布）</span></div>
+        <button id="apply-providers" type="button" class="primary" disabled>应用</button>
+      </div>
+      <div id="palette-list"></div>
+      <div class="palette-footer">
+        <button id="add-provider" type="button">＋ 添加 provider</button>
+      </div>
+    </aside>
+    <div id="pal-splitter" title="拖动调整模型列表宽度"></div>
+    <div id="canvas">
+      <div class="cv-toolbar">
+        <div class="cv-group">
+          <button id="add-route" type="button">＋ 添加路由</button>
         </div>
-        <div id="world">
-          <svg id="edges"><g id="edges-g"></g><path id="temp-edge"></path></svg>
-          <div id="nodes"></div>
+        <div class="cv-group">
+          <button id="global-test" type="button">测试所有路由</button>
+          <button id="apply-routes" type="button" class="primary" disabled>应用路由</button>
         </div>
+        <div class="cv-group help">
+          <button class="help-btn" type="button" data-act="strategy-help" title="路由策略帮助">路由策略帮助</button>
+        </div>
+        <span id="cv-hint">左侧拖模型到画布；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序</span>
+      </div>
+      <div class="cv-float">
+        <label class="z-slider" title="缩放（50%–200%）">
+          <input id="z-slider" type="range" min="0" max="4" step="1" value="1">
+          <span id="z-val">100%</span>
+        </label>
+        <button id="z-reset" type="button" title="重置视图">重置视图</button>
+        <button id="auto-layout" type="button" title="自动布局">自动布局</button>
+        <button id="ui-settings-open" type="button" title="颜色与透明度设置">设置</button>
+      </div>
+      <div id="world">
+        <svg id="edges"><g id="edges-g"></g><path id="temp-edge"></path></svg>
+        <div id="nodes"></div>
       </div>
     </div>
-  </section>
+  </div>
 </main>
+
+<dialog id="ui-settings">
+  <h3>外观设置</h3>
+  <label>路由入口卡片背景</label>
+  <div class="color-row">
+    <input id="c-route-color" type="color" value="#facc15">
+    <input id="c-route-opacity" type="range" min="0" max="100" step="1" value="30">
+    <span id="c-route-opacity-val">30%</span>
+  </div>
+  <label>模型卡片背景</label>
+  <div class="color-row">
+    <input id="c-model-color" type="color" value="#facc15">
+    <input id="c-model-opacity" type="range" min="0" max="100" step="1" value="30">
+    <span id="c-model-opacity-val">30%</span>
+  </div>
+  <div class="frow">
+    <button id="ui-settings-reset" type="button">恢复默认</button>
+    <button id="ui-settings-cancel" type="button">取消</button>
+    <button id="ui-settings-save" type="button" class="primary">保存</button>
+  </div>
+</dialog>
 
 <dialog id="modal">
   <h3 id="mtitle">添加 provider</h3>
@@ -577,12 +695,29 @@ position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair
   </div>
 </dialog>
 
+<dialog id="strategy-help">
+  <h3>路由策略说明</h3>
+  <div class="help-list">
+    <p><b>1. 首次建立会话</b>：没有会话绑定记录时，按所选策略从当前可用目标里选一个；请求成功后，把会话绑定到这个 provider/model/key。</p>
+    <p><b>2. 正常后续请求</b>：固定走绑定目标，不管策略是什么，也不因为“剩余额度变低”就提前切走；只要还能用就一直用。</p>
+    <p><b>3. 目标不可用时切换</b>：触发条件包括 5 小时/周/月限额耗尽、冷却中、目标被禁用、绑定目标请求失败且 fallback 成功。此时把这次切换当成“重新选一次”，仍然用原策略从剩余可用目标中选择：</p>
+    <p style="margin-left:18px">· <b>auto</b>：按配额评分选<br>· <b>failover</b>：按你排的顺序选第一个可用（卡片上的顺序 #1、#2…，用 ↑↓ 调整）<br>· <b>round_robin</b>：继续轮到一个可用目标<br>· <b>random</b>：从可用目标里随机选</p>
+    <p><b>4. 切换后固定到新目标</b>：不再因为旧目标恢复就自动跳回去，否则会话会来回抖、缓存全废。只有新目标也再次不可用时才再切一次。</p>
+    <p><b>5. 全都不可用</b>：直接报错，不随便乱选。</p>
+    <p><b>6. 切换后的第一轮</b>：新目标没有之前的缓存，需要完整 prefill 一次；从下一轮开始重新积累并命中它自己的缓存。这是无法避免的代价，但会话固定在新目标后就能稳定下来。</p>
+  </div>
+  <div class="frow">
+    <button id="strategy-help-close" type="button" class="primary">知道了</button>
+  </div>
+</dialog>
+
 <script>
 const $ = (s, el) => (el || document).querySelector(s);
 const state = {raw: null, providers: [], graph: {routes: [], models: []},
   view: {pan: {x: 40, y: 20}, zoom: 1}, linkingRouteId: null, results: {}, testing: new Set(),
-  epResults: {}, epTesting: new Set(), routeTesting: new Set(), autoLaid: true,
-  dirtyProviders: false, dirtyRoutes: false, globalTesting: false};
+  testingModels: new Set(), epResults: {}, epTesting: new Set(), routeTesting: new Set(),
+  autoLaid: true, dirtyProviders: false, dirtyRoutes: false,
+  pendingProviders: false, pendingRoutes: false, globalTesting: false};
 let idSeq = 0;
 function nextId(prefix){ return prefix + (++idSeq); }
 
@@ -668,53 +803,47 @@ function providerRefs(name){
   });
   return [...pats];
 }
-function renderProviders(){
-  const el = $('#providers');
-  if (!state.providers.length){ el.innerHTML = '<p class="empty">还没有 provider，点右上角添加。</p>'; return; }
-  el.innerHTML = state.providers.map((p, i) => {
-    const refs = providerRefs(p.name);
-    const first = p.keys[0] || {};
-    const note = first.note ? `<span class="dim"> · ${esc(first.note)}</span>` : '';
-    const chips = p.models.length
-      ? p.models.map(m => `<span class="chip">${esc(m)}</span>`).join('') : '<span class="dim">未设置</span>';
-    const refChips = refs.length
-      ? refs.map(r => `<span class="chip">${esc(r)}</span>`).join('') : '<span class="dim">未被引用</span>';
-    const testResults = p.models.map(m => {
-      const r = state.results[modelKey(p.name, m)];
-      if (!r) return '';
-      return `<span class="${r.ok ? 'res-ok' : 'res-bad'}">${esc(m)}: ${r.ok ? '✅ 可用' : '❌ ' + esc(r.message)}</span>`;
-    }).filter(Boolean).join('');
-    const testRow = p.models.length ? `<div class="kv"><span class="k">测试</span>
-        <select class="tpsel" data-provider="${i}">${p.models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join('')}</select>
-        <button data-provider="${i}" data-act="test-one">测试模型</button>
-        <button data-provider="${i}" data-act="test-all">测试全部模型</button>
-        ${state.testing.has(p.name) ? '<span class="dim">测试中…</span>' : ''}</div>
-      ${testResults ? `<div class="kv"><span class="k">结果</span>${testResults}</div>` : ''}` : '';
-    return `<div class="card">
-      <div class="card-head"><b>${esc(p.name)}</b><span class="tag">${esc(p.wire)}</span>
-        <span class="spacer"></span>
-        <button data-provider="${i}" data-act="edit">编辑</button>
-        <button data-provider="${i}" data-act="del" class="danger">删除</button></div>
-      <div class="kv"><span class="k">base_url</span><code>${esc(p.base_url)}</code></div>
-      <div class="kv"><span class="k">key</span><code>${esc(mask(first.key))}</code><span class="dim"> · ${p.keys.length} 条${note}</span></div>
-      <div class="kv"><span class="k">模型</span>${chips}</div>
-      ${testRow}
-      <div class="kv"><span class="k">被路由</span>${refChips}</div>
-    </div>`;
-  }).join('');
-}
 function strategyOptions(cur){
   return [['auto','自动（配额优先）'],['round_robin','轮询'],['failover','顺序'],['random','随机']]
     .map(([v,l]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${l}</option>`).join('');
 }
 function renderPalette(){
   const el = $('#palette-list');
-  if (!state.providers.length){ el.innerHTML = '<p class="empty">先添加 provider</p>'; return; }
-  el.innerHTML = state.providers.map(p => {
+  if (!state.providers.length){ el.innerHTML = '<p class="empty">还没有 provider，点下方 ＋ 添加。</p>'; return; }
+  el.innerHTML = state.providers.map((p, i) => {
+    const first = p.keys[0] || {};
+    const allTesting = state.testing.has(p.name);
     const items = p.models.length
-      ? p.models.map(m => `<div class="pitem" draggable="true" data-provider="${esc(p.name)}" data-model="${esc(m)}" title="拖到画布">${esc(m)}</div>`).join('')
+      ? p.models.map(m => {
+          const mk = modelKey(p.name, m);
+          const res = state.results[mk];
+          const oneTesting = state.testingModels.has(mk);
+          const testing = allTesting || oneTesting;
+          const mark = testing ? '<span class="pres dim">…</span>'
+            : res ? `<span class="pres ${res.ok ? 'pres-ok' : 'pres-bad'}" title="${esc(res.ok ? '可用' : res.message)}">${res.ok ? '✅' : '❌'}</span>` : '';
+          const err = res && !res.ok ? `<div class="pitem-err">${esc(res.message)}</div>` : '';
+          return `<div class="pitem-wrap">
+            <div class="pitem" draggable="true" data-provider="${esc(p.name)}" data-model="${esc(m)}" title="拖到画布">
+              <span class="pitem-name">${esc(m)}</span>${mark}
+              <button class="ptest" type="button" data-act="test-model" data-provider="${i}" data-model="${esc(m)}"
+                title="测试模型 ${esc(m)}"${testing ? ' disabled' : ''}>${testing ? '…' : '测试'}</button>
+            </div>${err}</div>`;
+        }).join('')
       : '<div class="dim">未设置模型</div>';
-    return `<div class="pgroup"><div class="pgroup-title">${esc(p.name)}</div>${items}</div>`;
+    const metaTitle = `${p.base_url}\\n${mask(first.key)} · ${p.keys.length} 条 key`;
+    return `<div class="pgroup">
+      <div class="pgroup-head">
+        <span class="pgroup-name" title="${esc(p.name)}">${esc(p.name)}</span>
+        <span class="pgroup-actions">
+          <button class="pmini" type="button" data-act="test-all" data-provider="${i}"
+            title="测试 ${esc(p.name)} 的全部模型"${allTesting || !p.models.length ? ' disabled' : ''}>${allTesting ? '…' : '测全部'}</button>
+          <button class="pmini" type="button" data-act="edit" data-provider="${i}" title="编辑 provider">编辑</button>
+          <button class="pmini danger" type="button" data-act="del" data-provider="${i}" title="删除 provider">×</button>
+        </span>
+      </div>
+      <div class="pgroup-meta" title="${esc(metaTitle)}">${esc(p.wire)} · ${p.keys.length} key</div>
+      ${items}
+    </div>`;
   }).join('');
 }
 function edgePath(e){
@@ -740,18 +869,27 @@ function drawEdges(){
   }
   g.innerHTML = parts.join('');
 }
+const ZOOM_STEPS = [0.5, 1, 1.25, 1.5, 2];
 function applyView(){
   const v = state.view;
   const world = $('#world');
   if (world) world.style.transform = `translate(${v.pan.x}px, ${v.pan.y}px) scale(${v.zoom})`;
   const z = $('#z-val'); if (z) z.textContent = Math.round(v.zoom * 100) + '%';
+  const sl = $('#z-slider');
+  if (sl){
+    let best = 0;
+    for (let i = 1; i < ZOOM_STEPS.length; i++){
+      if (Math.abs(Math.log(v.zoom / ZOOM_STEPS[i])) < Math.abs(Math.log(v.zoom / ZOOM_STEPS[best]))) best = i;
+    }
+    sl.value = best;
+  }
 }
 function renderRoutes(){
   renderPalette();
   const hint = $('#cv-hint');
   if (hint) hint.textContent = state.linkingRouteId
     ? '点击一个模型卡片完成连线（Esc 取消）'
-    : '拖动节点、平移空白处；滚轮缩放；从路由右侧圆点拖到模型卡片连线；点线可断开';
+    : '左侧拖模型到画布；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序';
   const routeHtml = state.graph.routes.map(r => `
     <div class="cnode route${state.linkingRouteId === r.id ? ' linking' : ''}" data-id="${r.id}" data-kind="route"
          style="left:${r.x}px;top:${r.y}px">
@@ -759,12 +897,16 @@ function renderRoutes(){
         <button class="tiny" data-act="test-route" data-id="${r.id}"${state.routeTesting.has(r.id) ? ' disabled' : ''}>${state.routeTesting.has(r.id) ? '测试中…' : '路由测试'}</button>
         <button class="btn-x" data-act="del-route" data-id="${r.id}" title="删除路由">×</button></div>
       <input class="npattern" data-id="${r.id}" value="${esc(r.pattern)}" placeholder="pattern，如 ^claude-opus-4-7" spellcheck="false" autocomplete="off">
-      <select class="nstrategy" data-id="${r.id}">${strategyOptions(r.strategy)}</select>
+      <div class="nstrategy-row">
+        <select class="nstrategy" data-id="${r.id}">${strategyOptions(r.strategy)}</select>
+      </div>
       <div class="port" data-port="${r.id}" title="拖到模型卡片连线（或点击后再点模型卡片）"></div>
     </div>`).join('');
   const modelHtml = state.graph.models.map(m => {
     const linked = !!m.routeId;
     const hasRoute = linked && state.graph.routes.some(r => r.id === m.routeId);
+    const sibs = hasRoute ? state.graph.models.filter(x => x.routeId === m.routeId) : [];
+    const order = hasRoute ? sibs.indexOf(m) + 1 : 0;
     const res = state.epResults[m.id];
     const testing = state.epTesting.has(m.id);
     const resHtml = testing
@@ -773,14 +915,16 @@ function renderRoutes(){
     return `
     <div class="cnode model${m.disabled ? ' off' : ''}" data-id="${m.id}" data-kind="model"
          style="left:${m.x}px;top:${m.y}px">
-      <div class="node-head">
-        <label class="sw" title="连通 / 断线"><input type="checkbox" class="ten" data-id="${m.id}"${m.disabled ? '' : ' checked'}${hasRoute ? '' : ' disabled'}><span>${m.disabled ? '断线' : '连通'}</span></label>
-        <span class="spacer"></span>
-        <button class="tiny" data-act="test-endpoint" data-id="${m.id}"${testing ? ' disabled' : ''}>测试</button>
+      <div class="mhead">
+        <div class="mname">${esc(m.model || '（未指定模型）')}</div>
         <button class="btn-x" data-act="del-model" data-id="${m.id}" title="移除卡片">×</button>
       </div>
-      <div class="mname">${esc(m.model || '（未指定模型）')}</div>
-      <div class="mprov">${esc(m.provider)}${hasRoute ? '' : ' · 未连接'}</div>
+      <div class="mconn">
+        <button class="tiny" data-act="test-endpoint" data-id="${m.id}"${testing ? ' disabled' : ''}>测试</button>
+        <label class="sw" title="连通 / 断线"><input type="checkbox" class="ten" data-id="${m.id}"${m.disabled ? '' : ' checked'}${hasRoute ? '' : ' disabled'}><span>${m.disabled ? '断线' : '连通'}</span></label>
+      </div>
+      <div class="mprov">${hasRoute && sibs.length > 1 ? `<span class="ord-btns"><button class="ord-btn up" type="button" data-act="move-up" data-id="${m.id}" title="上移（更优先）"${order === 1 ? ' disabled' : ''}>↑</button><button class="ord-btn down" type="button" data-act="move-down" data-id="${m.id}" title="下移"${order === sibs.length ? ' disabled' : ''}>↓</button></span>` : ''}
+        <span class="mprov-text" title="${esc(m.provider)}${hasRoute ? ` · 顺序 #${order}` : ' · 未连接'}">${esc(m.provider)}${hasRoute ? ` · 顺序 #${order}` : ' · 未连接'}</span></div>
       ${resHtml}
     </div>`;
   }).join('');
@@ -788,7 +932,7 @@ function renderRoutes(){
   applyView();
   drawEdges();
 }
-function renderAll(){ renderProviders(); renderRoutes(); }
+function renderAll(){ renderRoutes(); }
 
 /* ---------- events ---------- */
 document.addEventListener('click', e => {
@@ -796,10 +940,9 @@ document.addEventListener('click', e => {
   const act = b.dataset.act;
   if (act === 'edit') openModal(Number(b.dataset.provider));
   else if (act === 'del') delProvider(Number(b.dataset.provider));
-  else if (act === 'test-one'){
-    const sel = b.closest('.card').querySelector('.tpsel');
+  else if (act === 'test-model'){
     const p = state.providers[Number(b.dataset.provider)];
-    if (p && sel && sel.value) testOneModel(p.name, sel.value);
+    if (p) testOneModel(p.name, b.dataset.model);
   } else if (act === 'test-all'){
     const p = state.providers[Number(b.dataset.provider)];
     if (p) testAllModels(p.name);
@@ -807,6 +950,12 @@ document.addEventListener('click', e => {
   else if (act === 'del-model') delModel(b.dataset.id);
   else if (act === 'test-endpoint') testEndpoint(b.dataset.id);
   else if (act === 'test-route') testRoute(b.dataset.id);
+  else if (act === 'move-up') moveModel(b.dataset.id, -1);
+  else if (act === 'move-down') moveModel(b.dataset.id, 1);
+  else if (act === 'strategy-help'){
+    const d = $('#strategy-help');
+    if (d && !d.open) d.showModal();
+  }
 });
 document.addEventListener('input', e => {
   const t = e.target;
@@ -853,6 +1002,23 @@ function delModel(id){
   state.graph.models = state.graph.models.filter(m => m.id !== id);
   renderRoutes(); scheduleDraft('routes');
 }
+function moveModel(id, dir){
+  const m = state.graph.models.find(x => x.id === id);
+  if (!m || !m.routeId) return;
+  const sibs = state.graph.models.filter(x => x.routeId === m.routeId);
+  const i = sibs.indexOf(m), j = i + dir;
+  if (j < 0 || j >= sibs.length) return;
+  const other = sibs[j];
+  const a = state.graph.models.indexOf(m), b = state.graph.models.indexOf(other);
+  [state.graph.models[a], state.graph.models[b]] = [other, m];
+  if (state.autoLaid) layoutGraph();
+  else {
+    const pos = {x: m.x, y: m.y};
+    m.x = other.x; m.y = other.y;
+    other.x = pos.x; other.y = pos.y;
+  }
+  renderRoutes(); scheduleDraft('routes');
+}
 let connecting = null, dragging = null, panning = null;
 function startConnect(routeId, e){
   const r = state.graph.routes.find(x => x.id === routeId);
@@ -885,14 +1051,14 @@ function zoomBy(f, cx, cy){
   const mx = cx === undefined ? rect.width / 2 : cx - rect.left;
   const my = cy === undefined ? rect.height / 2 : cy - rect.top;
   const v = state.view;
-  const z = Math.min(2.5, Math.max(0.35, v.zoom * f));
+  const z = Math.min(2, Math.max(0.5, v.zoom * f));
   const wx = (mx - v.pan.x) / v.zoom, wy = (my - v.pan.y) / v.zoom;
   v.pan.x = mx - wx * z; v.pan.y = my - wy * z; v.zoom = z;
   applyView();
 }
 $('#canvas').addEventListener('pointerdown', e => {
   if (e.button !== 0) return;
-  if (e.target.closest && e.target.closest('.cv-toolbar')) return;
+  if (e.target.closest && e.target.closest('.cv-toolbar,.cv-float')) return;
   const port = e.target.closest ? e.target.closest('.port') : null;
   if (port){
     e.preventDefault(); e.stopPropagation();
@@ -906,12 +1072,21 @@ $('#canvas').addEventListener('pointerdown', e => {
       if (node.dataset.kind === 'model') connectModel(state.linkingRouteId, node.dataset.id);
       return;
     }
-    const item = node.dataset.kind === 'route'
+    const isRoute = node.dataset.kind === 'route';
+    const item = isRoute
       ? state.graph.routes.find(r => r.id === node.dataset.id)
       : state.graph.models.find(m => m.id === node.dataset.id);
     if (!item) return;
+    const members = [{item, el: node}];
+    if (isRoute && e.shiftKey){
+      for (const m of state.graph.models){
+        if (m.routeId !== item.id) continue;
+        const el = $(`.cnode.model[data-id="${m.id}"]`);
+        if (el) members.push({item: m, el});
+      }
+    }
     const w = toWorld(e.clientX, e.clientY);
-    dragging = {el: node, item, dx: w.x - item.x, dy: w.y - item.y};
+    dragging = {item, dx: w.x - item.x, dy: w.y - item.y, members};
     state.autoLaid = false;
     e.preventDefault();
     return;
@@ -929,11 +1104,16 @@ document.addEventListener('pointermove', e => {
   }
   if (dragging){
     const w = toWorld(e.clientX, e.clientY);
-    dragging.item.x = Math.round(w.x - dragging.dx);
-    dragging.item.y = Math.round(w.y - dragging.dy);
-    dragging.el.style.left = dragging.item.x + 'px';
-    dragging.el.style.top = dragging.item.y + 'px';
-    drawEdges();
+    const nx = Math.round(w.x - dragging.dx), ny = Math.round(w.y - dragging.dy);
+    const dx = nx - dragging.item.x, dy = ny - dragging.item.y;
+    if (dx || dy){
+      for (const mem of dragging.members){
+        mem.item.x += dx; mem.item.y += dy;
+        mem.el.style.left = mem.item.x + 'px';
+        mem.el.style.top = mem.item.y + 'px';
+      }
+      drawEdges();
+    }
   }
   if (panning){
     state.view.pan.x = panning.px + (e.clientX - panning.sx);
@@ -962,8 +1142,10 @@ $('#canvas').addEventListener('wheel', e => {
   e.preventDefault();
   zoomBy(Math.exp(-e.deltaY * 0.0015), e.clientX, e.clientY);
 }, {passive: false});
-$('#z-in').onclick = () => zoomBy(1.2);
-$('#z-out').onclick = () => zoomBy(1 / 1.2);
+$('#z-slider').addEventListener('input', e => {
+  const z = ZOOM_STEPS[Number(e.target.value)];
+  if (z) zoomBy(z / state.view.zoom);
+});
 $('#z-reset').onclick = () => { state.view = {pan: {x: 40, y: 20}, zoom: 1}; applyView(); };
 (function(){
   const sp = $('#pal-splitter'), pal = $('#palette');
@@ -993,7 +1175,7 @@ $('#z-reset').onclick = () => { state.view = {pan: {x: 40, y: 20}, zoom: 1}; app
   sp.addEventListener('pointercancel', end);
 })();
 function modelCardHeight(m){
-  let h = 78;
+  let h = 90;
   const res = state.epResults[m.id];
   if (res){
     const text = res.ok ? '✅ 可用' : ('❌ ' + (res.message || ''));
@@ -1005,20 +1187,34 @@ function modelCardHeight(m){
   return h;
 }
 function layoutGraph(){
-  let y = 30;
+  const canvas = $('#canvas');
+  const cw = (canvas && canvas.clientWidth) || Math.max(600, window.innerWidth - 320);
+  const ch = (canvas && canvas.clientHeight) || Math.max(400, window.innerHeight - 160);
+  const limit = Math.max(280, ch * 0.8);
+  const left = 40, top = 72, gapX = 70, gapY = 16, groupW = 530;
+  const maxCols = Math.max(1, Math.floor((cw - left - 20 + gapX) / (groupW + gapX)));
+  let col = 0, y = top;
+  const place = (h, apply) => {
+    if (y > top && y + h - top > limit && col + 1 < maxCols){ col++; y = top; }
+    const x = left + col * (groupW + gapX);
+    apply(x, y);
+    y += h + gapY;
+  };
   for (const r of state.graph.routes){
     const ms = state.graph.models.filter(m => m.routeId === r.id);
-    r.x = 40; r.y = y;
-    let cy = y;
-    for (const m of ms){
-      m.x = 360; m.y = cy;
-      cy += modelCardHeight(m) + 14;
-    }
-    y += Math.max(140, cy - y + 16);
+    const modelsH = ms.reduce((s, m) => s + modelCardHeight(m) + 14, 0);
+    place(Math.max(140, modelsH), (x, gy) => {
+      r.x = x; r.y = gy;
+      let cy = gy;
+      for (const m of ms){
+        m.x = x + 320; m.y = cy;
+        cy += modelCardHeight(m) + 14;
+      }
+    });
   }
   for (const m of state.graph.models){
     if (m.routeId && state.graph.routes.some(r => r.id === m.routeId)) continue;
-    m.x = 40; m.y = y; y += modelCardHeight(m) + 14;
+    place(modelCardHeight(m), (x, gy) => { m.x = x; m.y = gy; });
   }
 }
 async function probeTarget(m){
@@ -1094,9 +1290,9 @@ async function testAllRoutes(){
     }
   }
   state.globalTesting = false;
-  if (btn){ btn.disabled = false; btn.textContent = '全局测试'; }
+  if (btn){ btn.disabled = false; btn.textContent = '测试所有路由'; }
   scheduleDraft('routes');
-  showStatus(`全局测试完成：${routeCount} 条路由 / ${total} 个模型，${total - failed} 通过已连通，${failed} 失败已断开`);
+  showStatus(`测试所有路由完成：${routeCount} 条路由 / ${total} 个模型，${total - failed} 通过已连通，${failed} 失败已断开`);
 }
 $('#global-test').onclick = testAllRoutes;
 function autoLayout(){
@@ -1117,6 +1313,7 @@ $('#add-route').onclick = () => {
   if (inp) inp.focus();
 };
 document.addEventListener('dragstart', e => {
+  if (e.target.closest && e.target.closest('button')){ e.preventDefault(); return; }
   const it = e.target.closest ? e.target.closest('.pitem') : null;
   if (!it) return;
   e.dataTransfer.setData('application/json',
@@ -1161,39 +1358,45 @@ function delProvider(i){
 /* ---------- provider model tests ---------- */
 function modelKey(provName, model){ return provName + '::' + model; }
 async function testModel(provName, model){
+  const mk = modelKey(provName, model);
   const p = state.providers.find(x => x.name === provName);
   const key = p ? ((p.keys[0] || {}).key || '') : '';
   if (!p || !p.base_url || !key){
-    if (p) state.results[modelKey(provName, model)] = {ok:false, message:'缺少 base_url 或 api_key'};
-    renderProviders();
+    if (p) state.results[mk] = {ok:false, message:'缺少 base_url 或 api_key'};
+    renderPalette();
+    showStatus(`${provName} / ${model}: ❌ 缺少 base_url 或 api_key`, true);
     return false;
   }
+  state.testingModels.add(mk);
+  renderPalette();
   const r = await api('/config/api/provider/test',
     {base_url:p.base_url, api_key:key, wire:p.wire, model});
-  state.results[modelKey(provName, model)] =
+  state.testingModels.delete(mk);
+  state.results[mk] =
     {ok:!!r.ok, message:r.ok ? 'ok' : testFailReason(r.status, r.message || r.error || '失败')};
-  renderProviders();
+  renderPalette();
+  showStatus(`${provName} / ${model}: ${r.ok ? '✅ 可用' : '❌ ' + state.results[mk].message}`, !r.ok);
   return !!r.ok;
 }
 async function testOneModel(provName, model){
-  state.testing.add(provName);
-  renderProviders();
+  const mk = modelKey(provName, model);
+  if (state.testingModels.has(mk) || state.testing.has(provName)) return;
   await testModel(provName, model);
-  state.testing.delete(provName);
-  renderProviders();
 }
 async function testAllModels(provName){
   const p = state.providers.find(x => x.name === provName);
-  if (!p || !p.models.length) return;
+  if (!p || !p.models.length || state.testing.has(provName)) return;
   const models = p.models.slice();
   state.testing.add(provName);
-  renderProviders();
+  renderPalette();
+  let failed = 0;
   for (const m of models){
     if (!state.providers.some(x => x.name === provName)) break;
-    await testModel(provName, m);
+    if (!(await testModel(provName, m))) failed++;
   }
   state.testing.delete(provName);
-  renderProviders();
+  renderPalette();
+  showStatus(`${provName} 测试完成：${models.length - failed} 通过，${failed} 失败`, failed > 0);
 }
 
 /* ---------- provider modal ---------- */
@@ -1286,9 +1489,27 @@ $('#f-save').onclick = () => {
 
 /* ---------- draft autosave + apply ---------- */
 let draftTimer = null;
+function updateApplyIndicators(){
+  const p = $('#apply-providers');
+  if (p){
+    p.disabled = !state.pendingProviders;
+    p.classList.toggle('needs-apply', !!state.pendingProviders);
+  }
+  const r = $('#apply-routes');
+  if (r){
+    r.disabled = !state.pendingRoutes;
+    r.classList.toggle('needs-apply', !!state.pendingRoutes);
+  }
+}
 function scheduleDraft(section){
-  if (section === 'providers') state.dirtyProviders = true;
-  else if (section === 'routes') state.dirtyRoutes = true;
+  if (section === 'providers'){
+    state.dirtyProviders = true;
+    state.pendingProviders = true;
+  } else if (section === 'routes'){
+    state.dirtyRoutes = true;
+    state.pendingRoutes = true;
+  }
+  updateApplyIndicators();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(flushDraft, 500);
 }
@@ -1353,16 +1574,84 @@ function buildRoutes(quiet){
   }
   return out;
 }
+const BG_DEFAULTS = {route_bg:{color:'#facc15', opacity:30}, model_bg:{color:'#facc15', opacity:30}};
+let bgPrefs = {route_bg:{...BG_DEFAULTS.route_bg}, model_bg:{...BG_DEFAULTS.model_bg}};
+function validBgPref(v, fallback){
+  if (!v || typeof v.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(v.color)) return {...fallback};
+  const opacity = Number(v.opacity);
+  if (!Number.isFinite(opacity)) return {...fallback};
+  return {color:v.color.toLowerCase(), opacity:Math.max(0, Math.min(100, Math.round(opacity)))};
+}
+function rgbaOf(pref){
+  const n = parseInt(pref.color.slice(1), 16);
+  return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${(pref.opacity / 100).toFixed(2)})`;
+}
+function applyBgPrefs(prefs){
+  const p = prefs || bgPrefs;
+  document.documentElement.style.setProperty('--route-bg', rgbaOf(p.route_bg));
+  document.documentElement.style.setProperty('--model-bg', rgbaOf(p.model_bg));
+}
 function applyUi(ui){
   const w = ui && ui.palette_width;
-  if (typeof w !== 'number') return;
-  const max = Math.max(260, window.innerWidth - 380);
-  $('#palette').style.width = Math.min(max, Math.max(120, w)) + 'px';
+  if (typeof w === 'number'){
+    const max = Math.max(260, window.innerWidth - 380);
+    $('#palette').style.width = Math.min(max, Math.max(120, w)) + 'px';
+  }
+  bgPrefs = {
+    route_bg: validBgPref(ui && ui.route_bg, BG_DEFAULTS.route_bg),
+    model_bg: validBgPref(ui && ui.model_bg, BG_DEFAULTS.model_bg),
+  };
+  applyBgPrefs();
 }
+function fillColorSettings(){
+  for (const k of ['route', 'model']){
+    const p = bgPrefs[k + '_bg'];
+    $(`#c-${k}-color`).value = p.color;
+    $(`#c-${k}-opacity`).value = p.opacity;
+    $(`#c-${k}-opacity-val`).textContent = p.opacity + '%';
+  }
+}
+function colorSettingsValue(){
+  const read = k => ({color: $(`#c-${k}-color`).value, opacity: Number($(`#c-${k}-opacity`).value)});
+  return {route_bg: read('route'), model_bg: read('model')};
+}
+function previewColorSettings(){
+  const p = colorSettingsValue();
+  for (const k of ['route', 'model']) $(`#c-${k}-opacity-val`).textContent = p[k + '_bg'].opacity + '%';
+  applyBgPrefs(p);
+}
+$('#ui-settings-open').onclick = () => { fillColorSettings(); $('#ui-settings').showModal(); };
+$('#ui-settings').addEventListener('close', () => applyBgPrefs());
+for (const k of ['route', 'model']){
+  $(`#c-${k}-color`).addEventListener('input', previewColorSettings);
+  $(`#c-${k}-opacity`).addEventListener('input', previewColorSettings);
+}
+$('#ui-settings-reset').onclick = () => {
+  for (const k of ['route', 'model']){
+    $(`#c-${k}-color`).value = BG_DEFAULTS[k + '_bg'].color;
+    $(`#c-${k}-opacity`).value = BG_DEFAULTS[k + '_bg'].opacity;
+  }
+  previewColorSettings();
+};
+$('#ui-settings-cancel').onclick = () => $('#ui-settings').close();
+$('#ui-settings-save').onclick = async () => {
+  const p = colorSettingsValue();
+  const r = await api('/config/api/ui', p);
+  if (!r.ok){ showStatus('外观设置保存失败：' + (r.error || ''), true); return; }
+  bgPrefs = p;
+  applyBgPrefs();
+  $('#ui-settings').close();
+  showStatus('外观设置已保存');
+};
 async function reload(){
   const data = await api('/config/api/load');
   if (!data.ok){ showStatus('加载失败：' + (data.error || ''), true); return false; }
   state.raw = data.config || {};
+  if (data.drafts){
+    state.pendingProviders = !!data.drafts.providers;
+    state.pendingRoutes = !!data.drafts.routes;
+  }
+  updateApplyIndicators();
   applyUi(data.ui);
   normalize(); renderAll();
   return data;
@@ -1389,28 +1678,9 @@ async function applyRoutes(){
 }
 $('#apply-providers').onclick = applyProviders;
 $('#apply-routes').onclick = applyRoutes;
-async function discardDraft(scope){
-  const label = scope === 'providers' ? 'Provider' : '路由';
-  if (!confirm(`放弃${label}草稿，恢复为当前 config.yaml 的内容？`)) return;
-  if (!(await flushDraft())) return;
-  clearTimeout(draftTimer); draftTimer = null;
-  if (scope === 'providers') state.dirtyProviders = false;
-  else state.dirtyRoutes = false;
-  const r = await api('/config/api/discard', {scope});
-  if (!r.ok){ showStatus('放弃失败：' + (r.error || ''), true); return; }
-  await reload();
-  showStatus(`已放弃${label}草稿`);
-}
-$('#discard-providers').onclick = () => discardDraft('providers');
-$('#discard-routes').onclick = () => discardDraft('routes');
+$('#strategy-help-close').onclick = () => $('#strategy-help').close();
 
 /* ---------- boot ---------- */
-document.querySelectorAll('.tab').forEach(tab => tab.onclick = () => {
-  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === tab));
-  $('#tab-providers').hidden = tab.dataset.tab !== 'providers';
-  $('#tab-routes').hidden = tab.dataset.tab !== 'routes';
-  if (tab.dataset.tab === 'routes' && state.graph){ renderRoutes(); }
-});
 (async function boot(){
   showStatus('加载中…');
   const data = await reload();

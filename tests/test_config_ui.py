@@ -1,4 +1,6 @@
+import json
 import os
+import re
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -12,10 +14,11 @@ from flexgate.config import (
     ProviderConfig,
     RouteConfig,
     RouteTarget,
+    SchedulingConfig,
     load_config,
     save_config,
 )
-from flexgate.proxy import _apply_pool_strategy
+from flexgate.proxy import _apply_pool_strategy, handle_pool_request
 from flexgate.router import NoTargetAvailableError, resolve_pool_targets
 from flexgate.server import create_app
 
@@ -114,7 +117,10 @@ class StrategyOrderTests(unittest.TestCase):
             for name in ("a", "b", "c")
         }
         cands = [
-            SimpleNamespace(provider=provs[n], model=f"m-{n}", entry=ApiKey(f"k-{n}"))
+            SimpleNamespace(
+                provider=provs[n], model=f"m-{n}", entry=ApiKey(f"k-{n}"),
+                binding=(n, f"m-{n}", 0),
+            )
             for n in ("a", "b", "c")
         ]
 
@@ -157,6 +163,61 @@ class StrategyOrderTests(unittest.TestCase):
             _apply_pool_strategy(sched, None, p, route, targets)
             self.assertNotEqual(p.candidates[0].provider.name, "c")
             self.assertEqual(p.candidates[-1].provider.name, "c")
+
+    def test_bound_session_stays_first_for_all_strategies(self):
+        for strat in ("round_robin", "failover", "random"):
+            sched, plan, route, targets = self._setup()
+            route.strategy = strat
+            plan.matched_binding = plan.candidates[1].binding
+            _apply_pool_strategy(sched, None, plan, route, targets)
+            self.assertEqual(plan.candidates[0].provider.name, "b")
+
+    def test_unavailable_bound_target_reselects_via_strategy(self):
+        sched, plan, route, targets = self._setup()
+        route.strategy = "failover"
+        plan.matched_binding = plan.candidates[1].binding
+        sched.available = {"a": True, "b": False, "c": True}
+        _apply_pool_strategy(sched, None, plan, route, targets)
+        self.assertEqual(plan.candidates[0].provider.name, "a")
+
+
+class PoolUnavailableTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_unavailable_fails_fast(self):
+        prov = ProviderConfig("p", "https://p.example", [ApiKey("k")])
+        route = RouteConfig(
+            pattern=re.compile("^x$"),
+            provider_name="p",
+            targets=[RouteTarget("p", "m")],
+            strategy="random",
+            scheduling=SchedulingConfig(enabled=True),
+        )
+        cand = SimpleNamespace(
+            provider=prov, model="m", entry=prov.api_keys[0], key_index=0, label="p/m#1",
+            binding=("p", "m", 0),
+        )
+        plan = SimpleNamespace(
+            candidates=[cand], matched_binding=None, prefix_hashes=(),
+            is_new_prefix=True, reason="pool-weak",
+        )
+
+        class FakeSched:
+            def state_for(self, provider, entry):
+                return None
+
+            def _score_key(self, provider, entry, state, cfg):
+                return (False, 0, 1.0, 0.0)
+
+            async def ensure_pool_quotas(self, *args, **kwargs):
+                pass
+
+            def plan_pool_candidates(self, *args, **kwargs):
+                return plan
+
+        resp = await handle_pool_request(
+            None, {"model": "x", "messages": []}, {}, [(prov, "m", 1.0)], route, FakeSched()
+        )
+        self.assertEqual(resp.status_code, 429)
+        self.assertIn("no available targets", json.loads(resp.body)["error"]["message"])
 
 
 class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
@@ -235,6 +296,7 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         load = await self.client.get("/config/api/load")
         payload = load.json()
         self.assertTrue(payload["has_draft"])
+        self.assertEqual(payload["drafts"], {"providers": True, "routes": True})
         self.assertIn("p3", payload["config"]["providers"])
         self.assertEqual(payload["config"]["routes"][1]["strategy"], "round_robin")
 
@@ -331,6 +393,25 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bad.status_code, 400)
         loaded = await self.client.get("/config/api/load")
         self.assertEqual(loaded.json()["ui"]["palette_width"], 420)
+
+        resp = await self.client.post("/config/api/ui", json={
+            "route_bg": {"color": "#ABCDEF", "opacity": 30},
+            "model_bg": {"color": "#facc15", "opacity": 45},
+        })
+        self.assertEqual(resp.status_code, 200, resp.text)
+        ui = (await self.client.get("/config/api/load")).json()["ui"]
+        self.assertEqual(ui["route_bg"], {"color": "#abcdef", "opacity": 30})
+        self.assertEqual(ui["model_bg"], {"color": "#facc15", "opacity": 45})
+
+        for bad_bg in (
+            {"route_bg": {"color": "red", "opacity": 30}},
+            {"model_bg": {"color": "#facc15", "opacity": 150}},
+            {"model_bg": {"color": "#facc15", "opacity": True}},
+        ):
+            bad = await self.client.post("/config/api/ui", json=bad_bg)
+            self.assertEqual(bad.status_code, 400)
+        ui = (await self.client.get("/config/api/load")).json()["ui"]
+        self.assertEqual(ui["model_bg"], {"color": "#facc15", "opacity": 45})
 
     async def test_post_requires_json_content_type(self):
         resp = await self.client.post(

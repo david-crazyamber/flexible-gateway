@@ -964,9 +964,7 @@ class QuotaScheduler:
                     reason=f"prefix-strict-bypass(key#{matched_key_index + 1}-{'exhausted' if m_exhausted else 'cooling'})",
                 )
 
-            has_ready_peer = any(item[6] != matched_key_index for item in ready_sorted)
-            should_yield = (not m_avail) or (m_low5h and has_ready_peer)
-            if not should_yield or ranked[0] == matched_key_index:
+            if m_avail:
                 ranked = [matched_key_index] + [i for i in ranked if i != matched_key_index]
                 return DispatchPlan(
                     candidate_indices=ranked,
@@ -976,7 +974,7 @@ class QuotaScheduler:
                     is_new_prefix=False,
                     reason=f"prefix-weak(key#{matched_key_index + 1})",
                 )
-            why = "low5h" if (m_avail and m_low5h) else ("exhausted" if m_exhausted else "cooling")
+            why = "exhausted" if m_exhausted else "cooling"
             return DispatchPlan(
                 candidate_indices=ranked,
                 prefix_hashes=hashes,
@@ -1138,9 +1136,10 @@ class QuotaScheduler:
                     reason=f"pool-strict-bypass({m_cand.label}->{ordered[0].label})",
                 )
 
-            has_ready_peer = any(item[7].binding != matched_binding for item in ready_sorted)
-            should_yield = (not m_avail) or (m_low5h and has_ready_peer)
-            if not should_yield:
+            # Keep an established session on its bound target while the target
+            # is usable: low remaining quota must be spent, not abandoned.
+            # Only an unavailable (cooling/exhausted) target triggers a reselect.
+            if m_avail:
                 ordered = [m_cand] + same_model_ready + other_ready + same_model_low5h + other_low5h + tail_cooling
                 return PoolDispatchPlan(
                     scope=scope,
@@ -1166,7 +1165,7 @@ class QuotaScheduler:
                     is_new_prefix=False,
                     reason=f"pool-weak({m_cand.label})",
                 )
-            why = "low5h" if (m_avail and m_low5h) else ("exhausted" if m_exhausted else "cooling")
+            why = "exhausted" if m_exhausted else "cooling"
             return PoolDispatchPlan(
                 scope=scope,
                 candidates=ordered,
