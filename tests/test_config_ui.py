@@ -27,7 +27,7 @@ def _write_config(directory: str, extra_route: dict | None = None) -> str:
     path = os.path.join(directory, "config.yaml")
     data = {
         "config_version": 10,
-        "server": {"host": "127.0.0.1", "port": 9926},
+        "server": {"host": "127.0.0.1", "port": 8765},
         "providers": {
             "p1": {
                 "base_url": "https://p1.example/anthropic",

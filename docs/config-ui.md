@@ -1,117 +1,83 @@
-# Config 管理界面（config UI）
+# 配置管理 Web UI（`/config`）
 
-给 flexgate 加一条链路：在现有 Python server 里加 `/config` 路由，
-打开浏览器就是一个配置管理网页。不新建目录、不新增 node server、不加端口。
-改完点保存 → 自动备份旧 config → 写入新 config → 2 秒内自动热加载生效。
+Flexgate 在现有 Python 网关进程里内置一个配置管理网页：打开浏览器即可编辑
+provider 和路由，不需要额外前端服务、构建步骤或新端口。修改先写入草稿，只有
+点击「应用」才会备份并替换 `config.yaml`，随后由网关的热加载机制自动生效。
 
----
+## 设计要点
 
-## 1. 为什么这样设计
+- **复用现有进程**：`/config*` 路由挂在现有 Starlette app 上，随网关一起启动。
+- **草稿隔离**：provider 和路由分别保存为 `config.yaml` 同目录下的
+  `config.draft.providers.json` 和 `config.draft.routes.yml`；自动保存不影响正在
+  运行的配置。providers 草稿可能包含 API key，文件权限为 `0600`。
+- **应用时校验**：应用接口先写临时文件并用正常的 config loader 校验，通过后
+  备份 `config.yaml`（保留最近 5 份），再原子替换；校验失败不会改动线上配置。
+- **无构建前端**：单页 HTML/CSS/JS 直接内嵌在 `flexgate/config_ui.py` 中。
+- **仅本机使用**：默认监听 `127.0.0.1`，无额外鉴权；不要把 `/config` 暴露到公网。
+  POST 接口要求 `Content-Type: application/json`，并且不提供 CORS 响应头，
+  用于阻止跨站表单写入。
 
-- 现有 server 已经在监听端口（本机 9927 / VPS 9926），加几个 `/config` 下的
-  路由即可，复用现有热加载机制（`server.py` 每 2 秒检查一次
-  `config.yaml` 的 mtime，变了就自动重新加载路由）。
-- 写文件需要鉴权与备份逻辑，放在 server 端（Python）做，而不是让浏览器
-  直接改文件。
-- 前端就是一个静态 HTML + 少量 JS，由 server 直接吐出来，无构建。
-
-## 2. 新增路由（挂在现有 Starlette app 上）
+## HTTP 路由
 
 | 路由 | 方法 | 作用 |
 |---|---|---|
-| `/config` | GET | 返回单页 HTML（卡片式界面） |
-| `/config/api/load` | GET | 返回当前 config 的 JSON 快照（providers + routes） |
-| `/config/api/provider/test` | POST | 填 base_url + api_key，向该上游发一次最小探测（`max_tokens:1`），返回是否连通 |
-| `/config/api/provider/models` | POST | 连通后拉取该 provider 的模型列表（`available_models` 下拉来源）。很多平台没有标准 /models 接口，拉不到就降级为手填模型名，不阻塞保存 |
-| `/config/api/save` | POST | 接收修改后的完整 config；先写 `config.yaml.backup-YYYYmmdd-HHMMSS`，再写新 `config.yaml`；返回备份文件名 |
-| `/config/api/provider/delete` | POST | 删除一个不再被任何路由引用的 provider（有引用的拒绝） |
+| `/config` | GET | 返回配置管理单页 HTML |
+| `/config/api/load` | GET | 返回当前 config 快照、本地草稿状态和 UI 偏好 |
+| `/config/api/provider/test` | POST | 用填写的 `base_url` / `api_key` / `wire` 向上游发一次最小探测 |
+| `/config/api/provider/models` | POST | 尝试从上游 `/models` 或兼容端点拉取模型列表；失败时页面允许手填 |
+| `/config/api/draft` | POST | 保存 `providers` 和/或 `routes` 草稿 |
+| `/config/api/apply` | POST | 应用 `providers` / `routes` / 两者（`scope` 为 `providers`、`routes` 或 `all`） |
+| `/config/api/discard` | POST | 删除对应范围的草稿 |
+| `/config/api/ui` | POST | 保存界面偏好（左侧列表宽度、节点位置、卡片颜色/透明度） |
 
-全部只监听 127.0.0.1（现状），无需额外鉴权。
+## 页面功能
 
-## 3. 页面：两个标签页
+页面只有一块统一画布，不再分标签页：
 
-### 标签页 1 —— Providers（卡片式）
+- **Provider 面板**：页眉提供「添加 provider」和「应用」；每个 provider 可编辑、
+  删除、批量测试模型，单个模型也可直接测试连通性。删除 provider 前会检查路由
+  引用，有引用时在应用内对话框提示。
+- **拖拽建模**：把左侧模型拖到画布创建模型卡片；把模型卡片连到路由入口卡片，
+  组成该路由的 provider/model 目标。点击连线可断开。
+- **路由卡片**：添加/删除路由、编辑正则 pattern、选择策略
+  （`auto` / `failover` / `round_robin` / `random`）、执行路由测试；
+  工具条上的「路由策略帮助」解释会话绑定、失败切换与轮询语义。
+- **模型卡片**：测试连通性、切换「连通/断线」（对应 target 的 `disabled`）、
+  用 `↑↓` 调整同一路由内目标的优先级。
+- **画布操作**：
+  - 普通拖动路由卡片会连同它连接的模型卡片一起移动；按住 `Shift` 只移动路由卡片
+  - 拖动模型卡片可单独调整位置
+  - 平移空白处，滚轮缩放（50%–200%，悬浮条显示百分比）
+  - 「重置视图」回到初始缩放和位置
+  - 「自动布局」保持现有大致位置不变，对路由和模型卡片做对齐整理
+- **外观设置**：可分别选择路由入口卡片和模型卡片的颜色与透明度（0–100%），
+  实时预览并保存到 UI 偏好。
+- **应用提示**：provider 或路由有未应用修改时，对应「应用」按钮启用并带呼吸
+  边框动画；没有修改时按钮禁用。页面刷新后根据服务器上的草稿文件恢复状态。
 
-现有每个 provider 一张卡片：
+## 草稿与应用流程
 
-```
-┌─ deepseek-official ─────────────────────┐
-│ base_url: https://api.deepseek.com/...   │
-│ key:    sk-3d6…(打码) · 官方直连         │
-│ 模型:  deepseek-v4-pro, deepseek-flash   │
-│ 被路由: sonnet, 兜底                      │
-└──────────────────────────────────────────┘
-```
+1. 页面修改自动调用 `/config/api/draft` 保存草稿（provider 修改和路由修改互不
+   覆盖）。
+2. 点击 provider 或路由区域的「应用」后，前端先把待提交内容写入草稿，再调用
+   `/config/api/apply`。
+3. 服务端合并草稿到当前配置、补上 `config_version`、校验后备份并原子写入
+   `config.yaml`，成功后删除对应草稿文件。
+4. 网关的约 2 秒 mtime 监视器（或 SIGUSR1 热重载）拾取新配置并生效。
 
-- 「添加 provider」按钮 → 弹窗三项：
-  1. `base_url`
-  2. `api_key`（可多条）
-  3. 「测试并加载模型」按钮 → 调 test + models 接口，成功后模型列表出现在下拉里，勾选要列出的模型
-- 卡片上有「删除」：若被任何路由引用则提示不可删。
+## UI 偏好文件
 
-### 标签页 2 —— 路由（每条路由一张卡）
+界面偏好保存在与 `config.yaml` 同目录的 `config.ui.json`：
 
-按 tier 展示：`opus` / `sonnet` / `haiku` / 兜底，每张卡对应一条路由。
+- `palette_width`：左侧 provider 面板宽度（120–2000）
+- `route_bg` / `model_bg`：`{"color": "#rrggbb", "opacity": 0-100}`
+- `canvas`：路由和模型卡片的保存位置（按 pattern / route+provider+model 匹配）
 
-每张路由卡的内容：
+这些文件都属于本地运行时数据，默认被 `.gitignore` 忽略。
 
-```
-┌─ 路由: ^claude-sonnet ───────────────────────────┐
-│ 可选目标（按 provider 分组列出）:                 │
-│   ▸ deepseek-official                            │
-│       [●] deepseek-flash        [策略: 主]      │
-│       [○] deepseek-v4-pro                            │
-│   ▸ openference                                  │
-│       [●] DeepSeek-V4.1-Flash…    [策略: 备]      │
-│   [+ 添加目标]  →  选 provider → 选模型            │
-│ 路由策略: [ 轮询 ▾ ]   (轮询 / 顺序 / 随机)      │
-│ 总开关: [开]  每个目标行尾有一个 断线/连通 开关   │
-└──────────────────────────────────────────────────┘
-```
+## 相关实现
 
-- 一条路由同时勾中 ≥2 个目标 → 按「路由策略」在它们之间分配流量
-  （轮询 round-robin / 顺序 failover / 随机）。
-- 每个目标行可以单独「打断」：该线路被关掉，但条目还在，随时可以再连通。
-- 「添加目标」只从现有 provider 里选（provider + 模型成一条条目，
-  按 provider 分组显示），不提供在路由页里新建 provider。
-- 页面底部一个大「保存」按钮 → 调 save 接口。
-
-## 4. 需要新增到 config schema 的两个字段（最小改动）
-
-1. `RouteTarget.disabled: bool = False` —— 目标行尾的「断线」开关。
-   router/proxy 选择目标时跳过 disabled 目标；全禁用则该路由报错提示。
-   （目前 config.yaml 里没有任何"停用某条线"的表达方式，必须加。）
-2. `RouteConfig.strategy: str = "round_robin"` —— 该路由的策略：
-   `"round_robin"` / `"failover"` / `"random"`，默认 round_robin。
-   落到 `migrate.MIGRATIONS` 一个新版本（v7 → v8），旧文件自动升级。
-
-其余字段（providers、routes.pattern、active_key、schedule…）界面原样
-透传，不重写、不丢字段。save 时只改 `providers` 和 `routes` 两节，
-YAML 其余内容（含注释外的全部 key）保持不变。
-
-## 5. 保存流程（点「保存」后 server 端做的事）
-
-1. 校验提交的 config 能完整 parse（复用现有 config 加载器）。
-2. `config.yaml` → `config.yaml.backup-20260701-153000`（时间戳备份，保留最近 N=5 份，旧的删掉）。
-3. 原子写入新 `config.yaml`（写临时文件 + rename，带 `config_version`）。
-4. 热加载：server 的 2 秒 mtime 监视器自动拾取，**约 2 秒后生效**（用户说的"两分钟"实际是 2 秒，文档里按 2 秒写）。
-5. 返回备份文件名；前端 toast 提示「已保存，备份 xxx，即将自动生效」。
-
-## 6. 文件改动清单
-
-| 文件 | 改动 |
-|---|---|
-| `flexgate/server.py` | 新增上述 6 个 `/config*` 路由 + 单页 HTML 内嵌 |
-| `flexgate/config_ui.py`（新） | 页面 HTML/JS 模板 + 各接口的 handler 逻辑 |
-| `flexgate/config.py` | `RouteTarget.disabled`、`RouteConfig.strategy` 字段 + 序列化 |
-| `flexgate/migrate.py` | 新增 v7 → v8 迁移（加默认值） |
-| `flexgate/proxy.py` / `router.py` | 目标选择时尊重 `disabled`，多目标时按 `strategy` 选 |
-| `flexgate/fallback.py` | 404 列表里补上新路由（一行） |
-
-不新增目录（不建 `config/`）、不新增端口、不加 node。
-
-## 7. 范围外（这版不做）
-
-- schedule 时间段路由（界面不动它，save 原样保留）
-- api key 的多条管理（只展示第一条 + 计数；增删 key 仍走 `flexgate config edit`）
-- 权限/口令（仅 127.0.0.1 使用）
+- `flexgate/config_ui.py`：单页 HTML/JS 与 `/config*` handler
+- `flexgate/server.py`：注册 `/config` 路由
+- `flexgate/config.py` / `flexgate/router.py` / `flexgate/proxy.py`：路由策略与
+  disabled target 的运行时支持

@@ -11,9 +11,10 @@
 | `flexgate/proxy.py` | `handle_request()` — httpx 异步代理，per-key fallback 重试，SSE 流式 + JSON 透传；记录每个请求由哪把 key 服务 |
 | `flexgate/upstream_proxy.py` | provider 级 `use_proxy`：环境变量与常见本地 HTTP/SOCKS 代理自动检测、选择缓存和代理客户端复用，推理与 probe 共用 |
 | `flexgate/usage.py` | `flexgate status` / `flexgate usage` 的用量查询 — 各平台适配器（含 OpenAI Admin key 组织消费/上限查询）+ 按 wire 选择 Messages/Responses 的 minimal probe 兜底 + 查询失败缓存（`usage --force` 强制重查） |
-| `flexgate/server.py` | Starlette 应用，`POST /v1/messages` + `POST /v1/images/{generations,edits}` 端点，SIGUSR1 热重载 + 配置文件 watcher 自动重载 |
+| `flexgate/server.py` | Starlette 应用，`POST /v1/messages` + `POST /v1/images/{generations,edits}` 端点，`/config*` 配置 UI 路由，SIGUSR1 热重载 + 配置文件 watcher 自动重载 |
 | `flexgate/images.py` | OpenAI Images API → MiniMax `/v1/image_generation` 翻译（模型名映射、size 钳制、`b64_json` 透传；edits 返回 501） |
 | `flexgate/fallback.py` | 兜底路由：所有未服务路径返回 Anthropic/OpenAI 双兼容的结构化 JSON 错误（404 `route_not_found` / 405 / 501 `endpoint_not_supported`） |
+| `flexgate/config_ui.py` | 内置配置管理 Web UI（`/config`）及草稿/应用/探测接口；前端单页 HTML/JS 内嵌，无构建依赖 |
 | `flexgate/main.py` | 启动引导：加载配置 → 创建 app → 跑 uvicorn |
 | `flexgate/service.py` | systemd 用户服务的安装/启停/重载/状态（持久化运行的唯一入口）；journal 日志查看 |
 | `flexgate/healthcheck.py` | 上游连通性探测（`POST /v1/messages`，`max_tokens=1`），由 `doctor` 调用（`flexgate check` 为弃用别名） |

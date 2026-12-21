@@ -236,7 +236,7 @@ class SummaryViewTests(unittest.TestCase):
             weekly=WindowQuota(remaining_percent=81.0),
         )
         return {"zai": [UsageResult("zai", "key #1 (k)", "m", True, quota=quota,
-                                    index=0, masked_key="cbc4***sL7n", note="main")]}
+                                    index=0, masked_key="sk-a***demo", note="primary")]}
 
     def _render(self, **kwargs):
         buf = io.StringIO()

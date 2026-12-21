@@ -198,9 +198,9 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
             "minimax",
             "https://api.minimaxi.com/anthropic",
             [
-                ApiKey("sk-key-main-11111111", note="main", unlimited_weekly=True, five_hour_weight=0.25),
-                ApiKey("sk-key-tmy-22222222", note="tmy"),
-                ApiKey("sk-key-ywj-33333333", note="ywj"),
+                ApiKey("sk-key-primary-11111111", note="primary", unlimited_weekly=True, five_hour_weight=0.25),
+                ApiKey("sk-key-alpha-22222222", note="alpha"),
+                ApiKey("sk-key-beta-33333333", note="beta"),
             ],
             available_models=["MiniMax-M4", "MiniMax-M3.1-Flash"],
             scheduling=SchedulingConfig(
@@ -219,9 +219,9 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         prov = self._make_provider(spread=False)
         route = RouteConfig(re.compile("^MiniMax"), "minimax", preserve_model=True)
 
-        # main (#0): 5h=100%, weekly=unlimited (anchor U_w=1.0 -> score 1.0)
-        # tmy  (#1): 5h=55% (still >= 30% guardrail!), weekly=84% resetting in 6h (huge U_w)
-        # ywj  (#2): 5h=0% (exhausted), weekly=84%
+        # primary (#0): 5h=100%, weekly=unlimited (anchor U_w=1.0 -> score 1.0)
+        # alpha  (#1): 5h=55% (still >= 30% guardrail!), weekly=84% resetting in 6h (huge U_w)
+        # beta  (#2): 5h=0% (exhausted), weekly=84%
         sched._update_quota_sample(
             sched.state_for(prov, prov.api_keys[0]),
             QuotaInfo(five_hour=WindowQuota(100.0, wall() + 7200, 5.0), weekly=WindowQuota(100.0, wall() + 86400, unlimited=True)),
@@ -240,12 +240,12 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
 
         body = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "fresh1"}]}
         plan = sched.plan_candidates(prov, body, route)
-        # Even though tmy has lower 5h (55% vs main's 100%), draining its expiring finite weekly
-        # quota wins decisively; exhausted ywj (#2, 5h=0%) is excluded completely.
+        # Even though alpha has lower 5h (55% vs primary's 100%), draining its expiring finite weekly
+        # quota wins decisively; exhausted beta (#2, 5h=0%) is excluded completely.
         self.assertEqual(plan.candidate_indices, [1, 0])
 
-        # Once tmy's weekly quota becomes tight (e.g. 20% left with 5 days to go -> U_w < 1.0),
-        # unlimited-weekly main (#0, anchor 1.0) steps in to protect finite weekly quota!
+        # Once alpha's weekly quota becomes tight (e.g. 20% left with 5 days to go -> U_w < 1.0),
+        # unlimited-weekly primary (#0, anchor 1.0) steps in to protect finite weekly quota!
         wall.advance(60)
         sched._update_quota_sample(
             sched.state_for(prov, prov.api_keys[1]),
@@ -255,8 +255,8 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         plan2 = sched.plan_candidates(prov, body, route)
         self.assertEqual(plan2.candidate_indices[0], 0)
 
-        # If main's small 5h bucket drops dangerously low (e.g. 15% < 60% guard threshold) while
-        # tmy has 95% 5h, guardrail steps in so main doesn't crash into 5h=0%.
+        # If primary's small 5h bucket drops dangerously low (e.g. 15% < 60% guard threshold) while
+        # alpha has 95% 5h, guardrail steps in so primary doesn't crash into 5h=0%.
         sched._update_quota_sample(
             sched.state_for(prov, prov.api_keys[0]),
             QuotaInfo(five_hour=WindowQuota(15.0, wall() + 7140, 5.0), weekly=WindowQuota(100.0, wall() + 86340, unlimited=True)),
@@ -308,9 +308,9 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         prov.scheduling.five_hour_switch_threshold_percent = 10.0
         route = RouteConfig(re.compile("^MiniMax"), "minimax", preserve_model=True)
 
-        # ywj (#2): highest weekly urgency (84% resetting in 2h), BUT 5h dropped to 8% (< 10% threshold!)
-        # tmy (#1): 5h=80% (>= 10%), weekly=80% resetting in 3d
-        # main (#0): 5h=90% (>= 10%), weekly=unlimited
+        # beta (#2): highest weekly urgency (84% resetting in 2h), BUT 5h dropped to 8% (< 10% threshold!)
+        # alpha (#1): 5h=80% (>= 10%), weekly=80% resetting in 3d
+        # primary (#0): 5h=90% (>= 10%), weekly=unlimited
         sched._update_quota_sample(
             sched.state_for(prov, prov.api_keys[2]),
             QuotaInfo(five_hour=WindowQuota(8.0, wall() + 3600, 5.0), weekly=WindowQuota(84.0, wall() + 2 * 3600)),
@@ -327,14 +327,14 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
             wall(),
         )
 
-        # 1. Fresh request must NOT start on ywj (#2); it must switch to Ready key tmy (#1) first,
-        # placing low-5h ywj (#2) behind all Ready keys (#1, #0).
+        # 1. Fresh request must NOT start on beta (#2); it must switch to Ready key alpha (#1) first,
+        # placing low-5h beta (#2) behind all Ready keys (#1, #0).
         body = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "brand new task"}]}
         plan = sched.plan_candidates(prov, body, route)
         self.assertEqual(plan.candidate_indices, [1, 0, 2])
         self.assertIn("skipped-low5h:#3", plan.reason)
 
-        # 2. Sticky session previously on ywj (#2): low 5h is not exhausted, so
+        # 2. Sticky session previously on beta (#2): low 5h is not exhausted, so
         # weak sticky keeps using it instead of abandoning leftover quota.
         turn1 = {"model": "MiniMax-M4", "messages": [{"role": "user", "content": "existing conv"}]}
         h1 = extract_prefix_hashes(turn1)
@@ -343,7 +343,7 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan_weak.candidate_indices[0], 2)
         self.assertEqual(plan_weak.reason, "prefix-weak(key#3)")
 
-        # 3. In strict mode, existing sticky conversation stays on ywj (#2), while brand new task still switches to tmy (#1).
+        # 3. In strict mode, existing sticky conversation stays on beta (#2), while brand new task still switches to alpha (#1).
         prov.scheduling.prefix_sticky = "strict"
         plan_strict_old = sched.plan_candidates(prov, turn1, route)
         self.assertEqual(plan_strict_old.candidate_indices[0], 2)
@@ -369,19 +369,19 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         prov = self._make_provider(prefix_sticky="weak", spread=False)
         route = RouteConfig(re.compile("^MiniMax"), "minimax", preserve_model=True)
 
-        # Scenario 1: Bound key #2 (tmy) is actively pacing (burn 5x, next_slot +15s),
+        # Scenario 1: Bound key #2 (alpha) is actively pacing (burn 5x, next_slot +15s),
         # but still above 5h switch threshold (45% >= 10%). Weak sticky must NOT yield
         # to another key just to bypass pacing.
-        st_tmy = sched.state_for(prov, prov.api_keys[1])
-        st_ywj = sched.state_for(prov, prov.api_keys[2])
+        st_alpha = sched.state_for(prov, prov.api_keys[1])
+        st_beta = sched.state_for(prov, prov.api_keys[2])
         st_main = sched.state_for(prov, prov.api_keys[0])
         sched._update_quota_sample(
-            st_tmy, QuotaInfo(five_hour=WindowQuota(45.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 48 * 3600)), wall()
+            st_alpha, QuotaInfo(five_hour=WindowQuota(45.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 48 * 3600)), wall()
         )
-        st_tmy.ema_burn_pct_per_sec = 0.05  # heavy burn -> est_wait > 5s
-        st_tmy.next_slot_mono = mono() + 15.0
+        st_alpha.ema_burn_pct_per_sec = 0.05  # heavy burn -> est_wait > 5s
+        st_alpha.next_slot_mono = mono() + 15.0
         sched._update_quota_sample(
-            st_ywj, QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 48 * 3600)), wall()
+            st_beta, QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(80.0, wall() + 48 * 3600)), wall()
         )
         sched._update_quota_sample(
             st_main, QuotaInfo(five_hour=WindowQuota(90.0, wall() + 3600, 5.0), weekly=WindowQuota(100.0, wall() + 48 * 3600, unlimited=True)), wall()
@@ -393,8 +393,8 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan.candidate_indices[0], 1)
         self.assertEqual(plan.reason, "prefix-weak(key#2)")
 
-        # Scenario 2: Final hour before weekly reset (30 min left): ywj (5h=17%, wk=79%)
-        # and tmy (5h=30%, wk=79%) taper their weekly urgency so ample-5h main (5h=88%,
+        # Scenario 2: Final hour before weekly reset (30 min left): beta (5h=17%, wk=79%)
+        # and alpha (5h=30%, wk=79%) taper their weekly urgency so ample-5h primary (5h=88%,
         # unlimited weekly) takes over new requests instead of draining 5h dry.
         sched2 = QuotaScheduler(clock_mono=mono, clock_wall=wall)
         sched2._update_quota_sample(
@@ -663,7 +663,7 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
             )
 
         async def fake_usage(client, provider, entry, index, timeout):
-            # main=100/unlimited, tmy=100/90, ywj=0/84
+            # primary=100/unlimited, alpha=100/90, beta=0/84
             rem5 = 0.0 if index == 2 else 100.0
             q = QuotaInfo(
                 five_hour=WindowQuota(rem5, 2_000_000_000.0, 5.0),
@@ -679,7 +679,7 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
             app.state.scheduler = QuotaScheduler(usage_fetcher=fake_usage)
 
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
-                # Turn 1 (MiniMax-M3.1-Flash preserved verbatim) -> picks main (key 0)
+                # Turn 1 (MiniMax-M3.1-Flash preserved verbatim) -> picks primary (key 0)
                 r1 = await client.post("/v1/messages", json={
                     "model": "MiniMax-M3.1-Flash",
                     "messages": [{"role": "user", "content": "hello"}],
@@ -687,7 +687,7 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r1.status_code, 200)
                 self.assertEqual(used_keys[-1], (prov.api_keys[0].key, "MiniMax-M3.1-Flash"))
 
-                # Turn 2: key 0 returns 429 -> falls back to tmy (key 1), skipping exhausted ywj (key 2)
+                # Turn 2: key 0 returns 429 -> falls back to alpha (key 1), skipping exhausted beta (key 2)
                 fail_first_key_on_turn2["armed"] = True
                 r2 = await client.post("/v1/messages", json={
                     "model": "MiniMax-M3.1-Flash",
@@ -715,7 +715,7 @@ class SchedulerPolicyTests(unittest.IsolatedAsyncioTestCase):
 
 class ConfigUsageAndEditHelpersTests(unittest.IsolatedAsyncioTestCase):
     async def test_minimax_weekly_status_3_marks_unlimited(self):
-        prov = ProviderConfig("minimax", "https://api.minimaxi.com/anthropic", [ApiKey("sk-test-main-1234", note="main")])
+        prov = ProviderConfig("minimax", "https://api.minimaxi.com/anthropic", [ApiKey("sk-test-primary-1234", note="primary")])
         row = {
             "model_name": "general",
             "current_interval_remaining_percent": 100,
@@ -745,7 +745,7 @@ class ConfigUsageAndEditHelpersTests(unittest.IsolatedAsyncioTestCase):
                 "minimax": ProviderConfig(
                     "minimax",
                     "https://api.minimaxi.com/anthropic",
-                    [ApiKey("sk-real-key-1111", note="main", unlimited_weekly=True, five_hour_weight=0.25)],
+                    [ApiKey("sk-real-key-1111", note="primary", unlimited_weekly=True, five_hour_weight=0.25)],
                     available_models=["MiniMax-M4", "MiniMax-M3.1-Flash"],
                     scheduling=SchedulingConfig(enabled=True, prefix_sticky="weak", max_delay_seconds=25.0),
                     use_proxy=True,
@@ -789,28 +789,28 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
         kimi = ProviderConfig(
             "kimi",
             "https://api.kimi.com/coding",
-            [ApiKey("sk-kimi-11111111", note="ywj"), ApiKey("sk-kimi-22222222", note="gsj")],
+            [ApiKey("sk-kimi-11111111", note="beta"), ApiKey("sk-kimi-22222222", note="gamma")],
             available_models=["k3.1-pro"],
         )
         zhipu = ProviderConfig(
             "zhipu",
             "https://open.bigmodel.cn/api/anthropic",
-            [ApiKey("sk-zhipu-11111111", note="gsj")],
+            [ApiKey("sk-zhipu-11111111", note="gamma")],
             available_models=["glm-5.4"],
         )
         zhipu_team = ProviderConfig(
             "zhipu-team",
             "https://open.bigmodel.cn/api/anthropic",
-            [ApiKey("sk-team-11111111", note="yang"), ApiKey("sk-team-22222222", note="zhou")],
+            [ApiKey("sk-team-11111111", note="team-a"), ApiKey("sk-team-22222222", note="team-b")],
             available_models=["glm-5.4"],
         )
         minimax = ProviderConfig(
             "minimax",
             "https://api.minimaxi.com/anthropic",
             [
-                ApiKey("sk-mm-11111111", note="main", unlimited_weekly=True, five_hour_weight=0.25),
-                ApiKey("sk-mm-22222222", note="tmy"),
-                ApiKey("sk-mm-33333333", note="ywj"),
+                ApiKey("sk-mm-11111111", note="primary", unlimited_weekly=True, five_hour_weight=0.25),
+                ApiKey("sk-mm-22222222", note="alpha"),
+                ApiKey("sk-mm-33333333", note="beta"),
             ],
             available_models=["deepseek-flash", "MiniMax-M4"],
         )
@@ -868,8 +868,8 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
             )
 
         async def fake_usage(client, provider, entry, index, timeout):
-            # Give zhipu-team/yang highest quota, zhipu/gsj 2nd, kimi/gsj 3rd;
-            # zhipu-team/zhou weekly=0%, minimax/ywj 5h=0%, minimax/main 5h=70% (low weight)
+            # Give zhipu-team/team-a highest quota, zhipu/gamma 2nd, kimi/gamma 3rd;
+            # zhipu-team/team-b weekly=0%, minimax/beta 5h=0%, minimax/primary 5h=70% (low weight)
             table = {
                 "sk-team-11111111": (98.0, 96.0, False),
                 "sk-team-22222222": (100.0, 0.0, False),
@@ -993,8 +993,8 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
         sched = QuotaScheduler(clock_mono=mono, clock_wall=wall)
         targets = [(cfg.providers[t.provider_name], t.model, t.weight) for t in route.targets]
 
-        # Give minimax #3 (ywj) urgent weekly (84% in 2h) but 5h=9% (< 12% switch threshold),
-        # while minimax #2 (tmy) has 5h=80% (>= 12%), weekly=80% in 3d.
+        # Give minimax #3 (beta) urgent weekly (84% in 2h) but 5h=9% (< 12% switch threshold),
+        # while minimax #2 (alpha) has 5h=80% (>= 12%), weekly=80% in 3d.
         mm = cfg.providers["minimax"]
         sched._update_quota_sample(
             sched.state_for(mm, mm.api_keys[2]),

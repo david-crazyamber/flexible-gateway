@@ -55,12 +55,12 @@
 
 Usage (timeout 15s per key)
   zhipu
-    ✓ #1 cbc4***sL7n [main]  plan pro   5h remaining 88% · 4h 36m   weekly remaining 81% · 6d 16h 15m
-    ✓ #2 302b***RLBh [gsj]   plan max   5h remaining 100% · —   weekly remaining 99% · 6d 17h 46m
+    ✓ #1 sk-a***demo [primary]  plan pro   5h remaining 88% · 4h 36m   weekly remaining 81% · 6d 16h 15m
+    ✓ #2 sk-b***demo [backup]   plan max   5h remaining 100% · —   weekly remaining 99% · 6d 17h 46m
   deepseek
-    ✓ #1 sk-c***9e13 [official]  balance 489.61 CNY
+    ✓ #1 sk-c***demo [official]  balance 489.61 CNY
   ustc
-    ✗ #1 sk-G***jJYg  LiteLLM /key/info failed (ConnectError: ); probe: ConnectError:
+    ✗ #1 sk-d***demo  LiteLLM /key/info failed (ConnectError: ); probe: ConnectError:
 ```
 
 - **plan**：套餐名（GLM 个人版的 pro/max、GLM 团队版的套餐名、Kimi 的会员等级）；
@@ -97,13 +97,13 @@ Usage (timeout 15s per key)
 
 Usage (timeout 15s per key)
   kimi:
-    ✓ key #1 (sk-k***66N6) [ywj]  Kimi Code usages API (unofficial)
+    ✓ key #1 (sk-e***demo) [member]  Kimi Code usages API (unofficial)
         plan: advanced
         weekly remaining 63/100 (reset 08-28 22:17)
         5h window remaining 74/100 (reset 08-23 14:17)
         parallel limit: 30
   zhipu-team:
-    ✓ key #2 (ddb6***oZoj) [zhangsiyi]  zhipu team quota API (unofficial)
+    ✓ key #2 (sk-f***demo) [team-b]  zhipu team quota API (unofficial)
         plan: 团队套餐高级版 (until 2026-10-14, auto-renew off)
         5h window: used 264/35000 credits (1%), reset 09-25 14:00
         weekly window: used 93043/155000 credits (60%), reset 09-28 16:17
@@ -126,8 +126,8 @@ Usage (timeout 15s per key)
       "keys": [
         {
           "index": 1,
-          "key": "sk-c***jbgk",
-          "note": "main",
+          "key": "sk-g***demo",
+          "note": "primary",
           "ok": true,
           "skipped": false,
           "method": "MiniMax coding_plan API",
@@ -179,11 +179,11 @@ provider 下时缓存互不影响），此后 `flexgate status` / `flexgate usag
 Usage (timeout 15s per key)
   2 key(s) skipped — last check failed (recheck with: flexgate usage --force)
   zai
-    ✓ key #1 (9f2c***abCD)  cached (15s ago)
+    ✓ key #1 (sk-h***demo)  cached (15s ago)
         z.ai coding-plan quota API (unofficial) failed (platform error: 当前用户不存在coding plan); probe: key can serve glm-5.3
         recheck with: flexgate usage --force
   ustc
-    ✗ key #1 (sk-G***jJYg)  cached failure (8s ago)
+    ✗ key #1 (sk-d***demo)  cached failure (8s ago)
         LiteLLM /key/info failed (ConnectError: ); probe: ConnectError:
         recheck with: flexgate usage --force
 ```

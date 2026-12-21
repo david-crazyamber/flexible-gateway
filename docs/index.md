@@ -25,6 +25,8 @@ Claude Code → localhost:8765 → opus  → z.ai (glm-5.1)
 
 - **按 model 路由**：正则匹配请求中的 model 字段，首个命中生效，支持兜底路由；
   裸别名（`sonnet`/`opus`/`haiku`）与旧编号名自动归一化
+- **配置管理 Web UI**：内置 `/config` 画布界面，可拖拽管理 provider、模型与路由，
+  草稿自动保存、点击应用后热加载；详见 [配置管理界面](config-ui.md)
 - **定时路由**：按时间窗口自动切换路由（支持跨夜，如 22:00-06:00）
 - **多 key fallback**：同一上游配置多个 key，遇到 401/402/403/429/5xx/529
   或连接错误时自动切换到下一个 key
@@ -48,6 +50,7 @@ configuration
 api
 cli
 usage
+config-ui
 development
 ```
 

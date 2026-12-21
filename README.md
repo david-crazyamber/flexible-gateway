@@ -7,6 +7,8 @@
 
 完整文档见 **[agony5757.github.io/flexible-gateway](https://agony5757.github.io/flexible-gateway/)**（Sphinx 构建，源文件在 `docs/`，随 main 分支自动发布）。
 
+> 本仓库是 [Agony5757/flexible-gateway](https://github.com/Agony5757/flexible-gateway) 的衍生版本，保留原项目署名与说明，并新增内嵌配置管理 Web UI 等改动；原有文档与发布链接仍指向原项目。
+
 ## 用途
 
 Claude Code 只能配置一个 `ANTHROPIC_BASE_URL`，所有 tier（opus/sonnet/haiku）都指向同一个 provider。Flexgate 在本地启动一个 Anthropic 兼容端点，按 model 名称路由到不同 provider。
@@ -149,6 +151,25 @@ flexgate service install
 flexgate settings apply
 ```
 
+## 配置管理 Web UI（`/config`）
+
+网关内置一个单页配置管理界面，不需要额外服务或前端构建，随网关一起启动：
+
+```bash
+flexgate service start          # 或前台调试：flexgate run
+# 浏览器打开 http://127.0.0.1:8765/config（端口以 config.yaml 的 server.port 为准）
+```
+
+- 左侧 provider 面板：添加、编辑、删除 provider，测试单个/全部模型；把模型拖到画布创建模型卡片
+- 画布：路由入口卡片与模型卡片连线，点线断开；卡片 `↑↓` 调整目标顺序
+- 拖动：普通拖动路由会在移动路由卡片的同时带动它连接的模型卡片；按住 `Shift` 只移动路由卡片
+- 缩放：悬浮工具条提供 50%–200% 缩放、重置视图、自动布局和颜色/透明度设置
+- 路由策略：`auto` / `failover` / `round_robin` / `random`，可通过「路由策略帮助」查看说明
+- 先草稿后生效：修改自动保存为同目录草稿，点击「应用」后备份并原子替换 `config.yaml`，约 2 秒后热加载生效
+- 画布节点位置、左侧列表宽度、卡片颜色/透明度保存在 `config.ui.json`
+
+该界面默认面向本机使用（网关监听 `127.0.0.1`、无鉴权），不要将 `/config` 直接暴露到公网。详细说明见 [配置管理界面文档](docs/config-ui.md)。
+
 ## 命令参考
 
 ### 服务管理（默认持久化模式）
@@ -257,8 +278,8 @@ fallback 链、当前生效的路由，并逐一查询**每个 key** 的用量/�
 ```text
 Usage (timeout 15s per key)
   zai
-    ✓ #1 cbc4***sL7n [main]  plan pro   5h remaining 88% · 4h 36m   weekly remaining 81% · 6d 16h 15m
-    ✓ #2 302b***RLBh [gsj]   plan max   5h remaining 100% · —   weekly remaining 99% · 6d 17h 46m
+    ✓ #1 sk-a***demo [primary]  plan pro   5h remaining 88% · 4h 36m   weekly remaining 81% · 6d 16h 15m
+    ✓ #2 sk-b***demo [backup]   plan max   5h remaining 100% · —   weekly remaining 99% · 6d 17h 46m
 ```
 
 平台未返回的数据（明细里的 `?`）有固定语义：余额 `?` → `0%`；重置
@@ -416,6 +437,9 @@ API_TIMEOUT_MS、三个 `ANTHROPIC_DEFAULT_*_MODEL`），settings.json 中的
 | `~/.flexgate/service-state.json` | 最近一次成功启动所应用的 config 路径与 endpoint |
 | `~/.flexgate/update-check.json` | PyPI 新版本检查的缓存（24h 有效期） |
 | `~/.flexgate/usage-cache.json` | 用量查询失败缓存（key 指纹 + 错误文本；`usage --force` 重查后更新） |
+| `~/.flexgate/config.draft.providers.json` | config UI 的 provider 草稿（含 key，权限 0600；应用后删除） |
+| `~/.flexgate/config.draft.routes.yml` | config UI 的路由草稿（应用后删除） |
+| `~/.flexgate/config.ui.json` | config UI 偏好（画布节点位置、列表宽度、卡片颜色/透明度） |
 | `~/.config/systemd/user/flexgate.service` | 唯一的持久化服务 unit |
 | systemd journal | 服务日志（`flexgate log`，即 `journalctl --user -u flexgate`） |
 

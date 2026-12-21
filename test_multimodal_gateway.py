@@ -60,8 +60,8 @@ async def main():
     async with httpx.AsyncClient() as client:
         # Should strip images and add note — route → xiaomi, actual model mimo-v2.5-pro
         await test_case(client, "claude-sonnet-4-6", "xiaomi / mimo-v2.5-pro (should degrade)")
-        # Should pass images through — route → minimax-tmy, actual model MiniMax-M3
-        await test_case(client, "MiniMax-M3", "minimax-tmy / MiniMax-M3 (should support images)")
+        # Should pass images through — route → minimax-alpha, actual model MiniMax-M3
+        await test_case(client, "MiniMax-M3", "minimax-alpha / MiniMax-M3 (should support images)")
 
     print(f"\n{'='*60}")
     print("Done.")
