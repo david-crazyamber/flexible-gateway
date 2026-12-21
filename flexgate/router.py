@@ -15,6 +15,10 @@ class NoRouteMatchError(Exception):
         super().__init__(f"No route matches model: {model}")
 
 
+class NoTargetAvailableError(Exception):
+    """Every member of a matched pool route is disabled."""
+
+
 def _current_minutes() -> int:
     now = datetime.now()
     return now.hour * 60 + now.minute
@@ -96,6 +100,8 @@ def resolve_pool_targets(
     """Expand a multi-target pool route into concrete ``(provider, model, weight)`` tuples."""
     targets: list[tuple[ProviderConfig, str, float]] = []
     for t in route.targets:
+        if t.disabled:
+            continue
         provider = config.providers[t.provider_name]
         model = t.model or provider.default_model
         if not model:
@@ -103,6 +109,10 @@ def resolve_pool_targets(
                 f"Pool target '{t.provider_name}' has no model and no available_models"
             )
         targets.append((provider, model, t.weight))
+    if not targets:
+        raise NoTargetAvailableError(
+            f"Route '{route.pattern.pattern}': every target is disabled — enable one in the config UI"
+        )
     return targets
 
 

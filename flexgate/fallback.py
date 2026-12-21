@@ -26,7 +26,12 @@ import re
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-SUPPORTED_ROUTES = ("POST /v1/messages", "POST /v1/responses", "POST /v1/images/generations")
+SUPPORTED_ROUTES = (
+    "POST /v1/messages",
+    "POST /v1/responses",
+    "POST /v1/images/generations",
+    "GET /config",
+)
 
 
 def error_json(message: str, status: int, error_type: str, code: str) -> JSONResponse:

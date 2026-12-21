@@ -67,6 +67,8 @@ def _collect_targets(config: GatewayConfig) -> list[tuple[ProviderConfig, str | 
     for route in all_routes:
         if route.targets:
             for t in route.targets:
+                if t.disabled:
+                    continue
                 provider = config.providers.get(t.provider_name)
                 if provider is None:
                     continue

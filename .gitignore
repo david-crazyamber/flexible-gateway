@@ -20,3 +20,6 @@ com.flexgate.local.plist
 com.flexgate.tunnel.plist
 smoke_test_gateway.py
 config.yaml.backup-*
+config.yaml.tmp-*
+config.draft.providers.json
+config.draft.routes.yml

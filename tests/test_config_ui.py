@@ -1,0 +1,315 @@
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+
+import httpx
+import yaml
+
+from flexgate.config import (
+    ApiKey,
+    GatewayConfig,
+    ProviderConfig,
+    RouteConfig,
+    RouteTarget,
+    load_config,
+    save_config,
+)
+from flexgate.proxy import _apply_pool_strategy
+from flexgate.router import NoTargetAvailableError, resolve_pool_targets
+from flexgate.server import create_app
+
+
+def _write_config(directory: str, extra_route: dict | None = None) -> str:
+    path = os.path.join(directory, "config.yaml")
+    data = {
+        "config_version": 10,
+        "server": {"host": "127.0.0.1", "port": 9926},
+        "providers": {
+            "p1": {
+                "base_url": "https://p1.example/anthropic",
+                "api_keys": ["k1"],
+                "available_models": ["m1", "m2"],
+            },
+            "p2": {
+                "base_url": "https://p2.example/anthropic",
+                "api_keys": ["k2"],
+                "available_models": ["m3"],
+            },
+        },
+        "routes": [
+            {
+                "pattern": "^claude-sonnet",
+                "targets": [
+                    {"provider": "p1", "model": "m1"},
+                    {"provider": "p2", "model": "m3", "disabled": True},
+                ],
+                "strategy": "failover",
+            },
+            extra_route or {"pattern": ".*", "provider": "p1", "model": "m1"},
+        ],
+    }
+    with open(path, "w") as f:
+        yaml.safe_dump(data, f, sort_keys=False)
+    return path
+
+
+class SchemaTests(unittest.TestCase):
+    def test_disabled_and_strategy_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = _write_config(d)
+            cfg = load_config(path)
+            pool = cfg.routes[0]
+            self.assertEqual(pool.strategy, "failover")
+            self.assertTrue(pool.targets[1].disabled)
+            self.assertFalse(pool.targets[0].disabled)
+            self.assertEqual(cfg.routes[1].strategy, "auto")
+            save_config(cfg, path)
+            raw = yaml.safe_load(open(path))
+            self.assertEqual(raw["routes"][0]["strategy"], "failover")
+            self.assertTrue(raw["routes"][0]["targets"][1]["disabled"])
+            self.assertNotIn("strategy", raw["routes"][1])
+
+    def test_invalid_strategy_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = _write_config(d, {"pattern": ".*", "provider": "p1", "strategy": "bogus"})
+            with self.assertRaises(ValueError):
+                load_config(path)
+
+
+class DisabledTargetTests(unittest.TestCase):
+    def _config(self):
+        prov1 = ProviderConfig("p1", "https://p1.example", [ApiKey("k1")], ["m1"])
+        prov2 = ProviderConfig("p2", "https://p2.example", [ApiKey("k2")], ["m3"])
+        return GatewayConfig(providers={"p1": prov1, "p2": prov2})
+
+    def test_disabled_target_is_skipped(self):
+        cfg = self._config()
+        route = RouteConfig(
+            pattern=__import__("re").compile("^claude-sonnet"),
+            provider_name="p1",
+            targets=[
+                RouteTarget("p1", "m1"),
+                RouteTarget("p2", "m3", disabled=True),
+            ],
+        )
+        targets = resolve_pool_targets(cfg, route)
+        self.assertEqual([(p.name, m) for p, m, _ in targets], [("p1", "m1")])
+
+    def test_all_targets_disabled_raises(self):
+        cfg = self._config()
+        route = RouteConfig(
+            pattern=__import__("re").compile("^claude-sonnet"),
+            provider_name="p1",
+            targets=[RouteTarget("p1", "m1", disabled=True)],
+        )
+        with self.assertRaises(NoTargetAvailableError):
+            resolve_pool_targets(cfg, route)
+
+
+class StrategyOrderTests(unittest.TestCase):
+    def _setup(self):
+        provs = {
+            name: ProviderConfig(name, f"https://{name}.example", [ApiKey(f"k-{name}")])
+            for name in ("a", "b", "c")
+        }
+        cands = [
+            SimpleNamespace(provider=provs[n], model=f"m-{n}", entry=ApiKey(f"k-{n}"))
+            for n in ("a", "b", "c")
+        ]
+
+        class Scheduler:
+            available = {"a": True, "b": True, "c": True}
+
+            def state_for(self, provider, entry):
+                return None
+
+            def _score_key(self, provider, entry, state, cfg):
+                return (self.available[provider.name], 0, 1.0, 0.0)
+
+        plan = SimpleNamespace(candidates=list(cands), reason="", is_new_prefix=False)
+        targets = [(provs[n], f"m-{n}", 1.0) for n in ("a", "b", "c")]
+        route = RouteConfig(pattern=__import__("re").compile("x"), provider_name="a", strategy="failover")
+        return Scheduler(), plan, route, targets
+
+    def test_failover_follows_config_order(self):
+        sched, plan, route, targets = self._setup()
+        plan.candidates = [plan.candidates[2], plan.candidates[0], plan.candidates[1]]
+        _apply_pool_strategy(sched, None, plan, route, targets)
+        self.assertEqual([c.provider.name for c in plan.candidates], ["a", "b", "c"])
+
+    def test_round_robin_rotates_first_attempt(self):
+        sched, plan, route, targets = self._setup()
+        route.strategy = "round_robin"
+        first = []
+        for _ in range(3):
+            p = SimpleNamespace(candidates=list(plan.candidates), reason="", is_new_prefix=False)
+            _apply_pool_strategy(sched, None, p, route, targets)
+            first.append(p.candidates[0].provider.name)
+        self.assertEqual(sorted(first), ["a", "b", "c"])
+
+    def test_strategy_never_promotes_cooling_candidate(self):
+        sched, plan, route, targets = self._setup()
+        sched.available["c"] = False
+        route.strategy = "random"
+        for _ in range(10):
+            p = SimpleNamespace(candidates=list(plan.candidates), reason="", is_new_prefix=False)
+            _apply_pool_strategy(sched, None, p, route, targets)
+            self.assertNotEqual(p.candidates[0].provider.name, "c")
+            self.assertEqual(p.candidates[-1].provider.name, "c")
+
+
+class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.path = _write_config(self.dir.name)
+        self.app = create_app(load_config(self.path), config_path=self.path)
+        self.client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
+        )
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        self.dir.cleanup()
+
+    def _draft_files(self):
+        return [
+            os.path.join(self.dir.name, name)
+            for name in ("config.draft.providers.json", "config.draft.routes.yml")
+        ]
+
+    def _edited_sections(self):
+        return (
+            {
+                "p1": {
+                    "base_url": "https://p1.example/anthropic",
+                    "api_keys": ["k1"],
+                    "available_models": ["m1", "m2"],
+                },
+                "p2": {
+                    "base_url": "https://p2.example/anthropic",
+                    "api_keys": ["k2"],
+                    "available_models": ["m3"],
+                },
+                "p3": {
+                    "base_url": "https://p3.example",
+                    "api_keys": ["k3"],
+                    "available_models": ["m9"],
+                },
+            },
+            [
+                {
+                    "pattern": "^claude-sonnet",
+                    "targets": [
+                        {"provider": "p1", "model": "m1"},
+                        {"provider": "p2", "model": "m3", "disabled": True},
+                    ],
+                    "strategy": "failover",
+                },
+                {
+                    "pattern": ".*",
+                    "targets": [
+                        {"provider": "p3", "model": "m9"},
+                        {"provider": "p1", "model": "m1", "disabled": True},
+                    ],
+                    "strategy": "round_robin",
+                },
+            ],
+        )
+
+    async def test_page_served(self):
+        resp = await self.client.get("/config")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("/config/api/apply", resp.text)
+
+    async def test_draft_save_leaves_live_config_untouched(self):
+        before = open(self.path).read()
+        providers, routes = self._edited_sections()
+        saved = await self.client.post(
+            "/config/api/draft", json={"providers": providers, "routes": routes}
+        )
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(open(self.path).read(), before)
+        self.assertTrue(all(os.path.exists(p) for p in self._draft_files()))
+
+        load = await self.client.get("/config/api/load")
+        payload = load.json()
+        self.assertTrue(payload["has_draft"])
+        self.assertIn("p3", payload["config"]["providers"])
+        self.assertEqual(payload["config"]["routes"][1]["strategy"], "round_robin")
+
+    async def test_apply_writes_config_backup_and_clears_draft(self):
+        providers, routes = self._edited_sections()
+        resp = await self.client.post(
+            "/config/api/apply", json={"providers": providers, "routes": routes}
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertTrue(resp.json()["ok"])
+        self.assertTrue(
+            os.path.exists(os.path.join(self.dir.name, resp.json()["backup"]))
+        )
+        self.assertFalse(any(os.path.exists(p) for p in self._draft_files()))
+
+        cfg = load_config(self.path)
+        self.assertIn("p3", cfg.providers)
+        self.assertEqual(cfg.routes[1].strategy, "round_robin")
+        self.assertTrue(cfg.routes[1].targets[1].disabled)
+        self.assertFalse((await self.client.get("/config/api/load")).json()["has_draft"])
+
+    async def test_scoped_save_and_apply_are_independent(self):
+        providers, routes = self._edited_sections()
+        saved = await self.client.post("/config/api/draft", json={"routes": routes})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertFalse(os.path.exists(self._draft_files()[0]))
+        self.assertTrue(os.path.exists(self._draft_files()[1]))
+
+        applied = await self.client.post(
+            "/config/api/apply", json={"scope": "providers", "providers": providers}
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertFalse(os.path.exists(self._draft_files()[0]))
+        self.assertTrue(os.path.exists(self._draft_files()[1]))
+        self.assertIn("p3", load_config(self.path).providers)
+        self.assertEqual(load_config(self.path).routes[1].pattern.pattern, ".*")
+
+        applied = await self.client.post(
+            "/config/api/apply", json={"scope": "routes", "routes": routes}
+        )
+        self.assertEqual(applied.status_code, 200, applied.text)
+        self.assertFalse(any(os.path.exists(p) for p in self._draft_files()))
+        cfg = load_config(self.path)
+        self.assertIn("p3", cfg.providers)
+        self.assertEqual(cfg.routes[1].strategy, "round_robin")
+
+    async def test_apply_rejects_invalid_config_and_keeps_draft(self):
+        before = open(self.path).read()
+        providers, routes = self._edited_sections()
+        routes.append({"pattern": "^broken", "provider": "nope"})
+        resp = await self.client.post(
+            "/config/api/apply", json={"providers": providers, "routes": routes}
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(resp.json()["ok"])
+        self.assertEqual(open(self.path).read(), before)
+        self.assertTrue(all(os.path.exists(p) for p in self._draft_files()))
+
+    async def test_discard_removes_draft(self):
+        providers, routes = self._edited_sections()
+        await self.client.post(
+            "/config/api/draft", json={"providers": providers, "routes": routes}
+        )
+        resp = await self.client.post("/config/api/discard", json={})
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(any(os.path.exists(p) for p in self._draft_files()))
+        self.assertNotIn("p3", (await self.client.get("/config/api/load")).json()["config"]["providers"])
+
+    async def test_post_requires_json_content_type(self):
+        resp = await self.client.post(
+            "/config/api/apply", content=b"x",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(resp.status_code, 415)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-CURRENT_CONFIG_VERSION = 9
+CURRENT_CONFIG_VERSION = 10
 
 # ── per-step migration rules ──────────────────────────────────────
 # Each rule takes the raw config dict at version N and returns it upgraded
@@ -132,6 +132,16 @@ def _migrate_8_to_9(data: dict) -> dict:
     return data
 
 
+def _migrate_9_to_10(data: dict) -> dict:
+    """Add optional per-target `disabled` and per-route `strategy`.
+
+    Existing pools keep the quota-aware target order (``strategy`` defaults to
+    ``auto``) and every member stays enabled, so this step only records the
+    version bump.
+    """
+    return data
+
+
 # version N → rule upgrading N to N+1
 MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     0: _migrate_0_to_1,
@@ -143,6 +153,7 @@ MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     6: _migrate_6_to_7,
     7: _migrate_7_to_8,
     8: _migrate_8_to_9,
+    9: _migrate_9_to_10,
 }
 
 

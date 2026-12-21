@@ -15,6 +15,15 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from flexgate.config import GatewayConfig, load_config
+from flexgate.config_ui import (
+    config_load,
+    config_page,
+    draft_apply,
+    draft_discard,
+    draft_save,
+    provider_models,
+    provider_test,
+)
 from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_pool_request, handle_request
@@ -23,7 +32,12 @@ from flexgate.responses import (
     responses_request_to_anthropic,
     translate_response,
 )
-from flexgate.router import NoRouteMatchError, resolve, resolve_pool_targets
+from flexgate.router import (
+    NoRouteMatchError,
+    NoTargetAvailableError,
+    resolve,
+    resolve_pool_targets,
+)
 from flexgate.scheduler import QuotaScheduler
 from flexgate.upstream_proxy import close_upstream_proxy_clients
 
@@ -58,7 +72,10 @@ async def messages(request: Request) -> JSONResponse:
     incoming_headers = dict(request.headers)
     scheduler: QuotaScheduler | None = getattr(request.app.state, "scheduler", None)
     if route.is_pool:
-        targets = resolve_pool_targets(config, route)
+        try:
+            targets = resolve_pool_targets(config, route)
+        except NoTargetAvailableError as exc:
+            return _error_json("not_found_error", str(exc), 503)
         pool_label = f"pool({','.join(f'{p.name}/{m}' for p, m, _ in targets)})"
         logger.info("[%s] %s -> %s", schedule_name, model_name, pool_label)
         assert scheduler is not None
@@ -123,7 +140,10 @@ async def responses(request: Request) -> JSONResponse:
     incoming_headers = dict(request.headers)
     scheduler: QuotaScheduler | None = getattr(request.app.state, "scheduler", None)
     if route.is_pool:
-        targets = resolve_pool_targets(config, route)
+        try:
+            targets = resolve_pool_targets(config, route)
+        except NoTargetAvailableError as exc:
+            return error_json(str(exc), 503, "not_found_error", "route_not_found")
         pool_label = f"pool({','.join(f'{p.name}/{m}' for p, m, _ in targets)})"
         logger.info("[%s] %s -> %s [responses->pool]", schedule_name, model_name, pool_label)
         try:
@@ -230,6 +250,14 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
         Route("/v1/responses", responses, methods=["POST"]),
         Route("/v1/images/generations", images_generate, methods=["POST"]),
         Route("/v1/images/edits", images_edits, methods=["POST"]),
+        # Config management UI (localhost only, same port as the gateway).
+        Route("/config", config_page, methods=["GET"]),
+        Route("/config/api/load", config_load, methods=["GET"]),
+        Route("/config/api/provider/test", provider_test, methods=["POST"]),
+        Route("/config/api/provider/models", provider_models, methods=["POST"]),
+        Route("/config/api/draft", draft_save, methods=["POST"]),
+        Route("/config/api/apply", draft_apply, methods=["POST"]),
+        Route("/config/api/discard", draft_discard, methods=["POST"]),
         # Catch-all last: structured, reasoned errors for anything unsupported.
         Route(
             "/{path:path}",
@@ -260,4 +288,5 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
 
     app = Starlette(routes=routes, lifespan=lifespan)
     app.state.scheduler = scheduler
+    app.state.config_path = config_path
     return app

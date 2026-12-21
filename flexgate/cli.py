@@ -138,10 +138,13 @@ def _route_json(r: RouteConfig) -> dict:
             "pattern": r.pattern.pattern,
             "tier": PATTERN_TIERS.get(r.pattern.pattern),
             "targets": [
-                {"provider": t.provider_name, "model": t.model, "weight": t.weight}
+                {"provider": t.provider_name, "model": t.model, "weight": t.weight,
+                 **({"disabled": True} if t.disabled else {})}
                 for t in r.targets
             ],
         }
+        if r.strategy != "auto":
+            out["strategy"] = r.strategy
         if r.scheduling is not None:
             out["scheduling"] = _serialize_scheduling(r.scheduling)
         return out
@@ -501,7 +504,8 @@ def _print_route_table(routes: list[RouteConfig], indent: int = 2) -> None:
             tier_col = " " * tier_w
         if r.targets:
             members = ", ".join(
-                f"{t.provider_name}/{t.model}" if t.model else t.provider_name
+                (f"{t.provider_name}/{t.model}" if t.model else t.provider_name)
+                + (" (off)" if t.disabled else "")
                 for t in r.targets
             )
             target = f"pool[{members}]"

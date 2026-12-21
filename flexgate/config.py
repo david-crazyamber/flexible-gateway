@@ -63,6 +63,11 @@ class ApiKey:
 PREFIX_STICKY_MODES = ("off", "weak", "strict")
 DEFAULT_PREFIX_CACHE_TTL_SECONDS = 3 * 24 * 3600.0  # 3 days max retention
 
+# How a multi-target pool route chooses which enabled target gets the first
+# attempt: "auto" keeps the quota-aware ranking (unchanged default behavior);
+# the rest pick from the currently usable targets only.
+ROUTE_STRATEGIES = ("auto", "round_robin", "failover", "random")
+
 
 @dataclass
 class SchedulingConfig:
@@ -125,6 +130,8 @@ class RouteTarget:
     provider_name: str
     model: str | None = None
     weight: float = 1.0
+    # A disabled member stays configured but receives no traffic.
+    disabled: bool = False
 
 
 @dataclass
@@ -145,6 +152,8 @@ class RouteConfig:
     # unified quota-aware scheduler).
     targets: list[RouteTarget] = field(default_factory=list)
     scheduling: SchedulingConfig | None = None
+    # Pool target order for the first attempt (see ROUTE_STRATEGIES).
+    strategy: str = "auto"
 
     @property
     def is_pool(self) -> bool:
@@ -347,6 +356,15 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
     return keys
 
 
+def _parse_strategy(pattern: str, raw: object) -> str:
+    strategy = raw.get("strategy", "auto") if isinstance(raw, dict) else "auto"
+    if strategy not in ROUTE_STRATEGIES:
+        raise ValueError(
+            f"Route '{pattern}': 'strategy' must be one of {ROUTE_STRATEGIES} (got {strategy!r})"
+        )
+    return strategy
+
+
 def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) -> list[RouteConfig]:
     routes: list[RouteConfig] = []
     for r in raw_routes:
@@ -373,7 +391,14 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
                     item.get("weight"),
                     1.0,
                 )
-                targets.append(RouteTarget(provider_name=tp, model=tm, weight=tw))
+                disabled = item.get("disabled", False)
+                if not isinstance(disabled, bool):
+                    raise ValueError(
+                        f"Route '{r['pattern']}' target '{tp}': 'disabled' must be a boolean"
+                    )
+                targets.append(RouteTarget(
+                    provider_name=tp, model=tm, weight=tw, disabled=disabled,
+                ))
 
             sched = _parse_scheduling(f"route:{r['pattern']}", r.get("scheduling"))
             if sched is None:
@@ -386,6 +411,7 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
                 preserve_model=False,
                 targets=targets,
                 scheduling=sched,
+                strategy=_parse_strategy(r["pattern"], r),
             ))
             continue
 
@@ -419,6 +445,7 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
             model=model,
             key_index=active_raw - 1,
             preserve_model=preserve_model,
+            strategy=_parse_strategy(r["pattern"], r),
         ))
     return routes
 
@@ -513,8 +540,12 @@ def _serialize_routes(routes: list[RouteConfig]) -> list[dict]:
                     td["model"] = t.model
                 if t.weight != 1.0:
                     td["weight"] = t.weight
+                if t.disabled:
+                    td["disabled"] = True
                 t_list.append(td)
             r: dict = {"pattern": route.pattern.pattern, "targets": t_list}
+            if route.strategy != "auto":
+                r["strategy"] = route.strategy
             if route.scheduling is not None:
                 r["scheduling"] = _serialize_scheduling(route.scheduling)
             result.append(r)
@@ -526,6 +557,8 @@ def _serialize_routes(routes: list[RouteConfig]) -> list[dict]:
             r["preserve_model"] = True
         if route.key_index:
             r["active_key"] = route.key_index + 1
+        if route.strategy != "auto":
+            r["strategy"] = route.strategy
         result.append(r)
     return result
 

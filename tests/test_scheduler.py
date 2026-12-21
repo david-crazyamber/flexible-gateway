@@ -738,7 +738,7 @@ class ConfigUsageAndEditHelpersTests(unittest.IsolatedAsyncioTestCase):
     def test_config_roundtrip_migration_and_edit_helpers(self):
         migrated, applied = migrate_data({"config_version": 5, "providers": {}, "routes": []})
         self.assertEqual(migrated["config_version"], CURRENT_CONFIG_VERSION)
-        self.assertEqual(len(applied), 4)
+        self.assertEqual(len(applied), CURRENT_CONFIG_VERSION - 5)
 
         cfg = GatewayConfig(
             providers={

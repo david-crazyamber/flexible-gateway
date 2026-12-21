@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import random
 
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
@@ -101,6 +102,38 @@ def _normalize_effort_for_model(body_json: dict, model: str, wire: str = "anthro
 # (dead key, quota/balance exhausted, rate limited, overloaded) — retry the
 # same request with the provider's next fallback key, if any.
 FALLBACK_STATUSES = {401, 402, 403, 429, 500, 502, 503, 529}
+
+_round_robin_cursors: dict[str, int] = {}
+
+
+def _apply_pool_strategy(scheduler, sched_cfg, plan, route, targets) -> None:
+    """Reorder the first-attempt candidates per the route's ``strategy``.
+
+    Only currently usable (non-cooling, non-exhausted) candidates are permuted;
+    cooling fallbacks keep their place at the tail so a strategy can never send
+    traffic to a key the quota scheduler already ruled out.
+    """
+    if route.strategy == "auto" or len(plan.candidates) < 2:
+        return
+    usable: list = []
+    tail: list = []
+    for cand in plan.candidates:
+        state = scheduler.state_for(cand.provider, cand.entry)
+        available = scheduler._score_key(cand.provider, cand.entry, state, sched_cfg)[0]
+        (usable if available else tail).append(cand)
+    if len(usable) < 2:
+        return
+    if route.strategy == "random":
+        random.shuffle(usable)
+    elif route.strategy == "failover":
+        order = {(p.name, m): i for i, (p, m, _w) in enumerate(targets)}
+        usable.sort(key=lambda c: order.get((c.provider.name, c.model), len(order)))
+    else:  # round_robin
+        cursor = _round_robin_cursors.get(route.pattern.pattern, 0)
+        _round_robin_cursors[route.pattern.pattern] = cursor + 1
+        cursor %= len(usable)
+        usable = usable[cursor:] + usable[:cursor]
+    plan.candidates = usable + tail
 
 
 def _mask_key(key: str) -> str:
@@ -367,6 +400,8 @@ async def handle_pool_request(
         msg = scheduler.exhaustion_message(f"Pool '{route.pattern.pattern}'", all_pairs)
         logger.warning("%s — failing fast with HTTP 429", msg)
         return _error_json("rate_limit_error", msg, 429)
+
+    _apply_pool_strategy(scheduler, sched_cfg, plan, route, targets)
 
     logger.info(
         "Pool %s: dispatch plan %s -> order %s",
