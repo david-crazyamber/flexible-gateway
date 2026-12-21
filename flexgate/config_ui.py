@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import glob
 import json
+import math
 import os
 import shutil
 import time
@@ -369,6 +370,50 @@ def _color_pref(value: object) -> dict | None:
     return {"color": color.lower(), "opacity": int(round(opacity))}
 
 
+def _position_pref(value: dict) -> dict | None:
+    x, y = value.get("x"), value.get("y")
+    if isinstance(x, bool) or isinstance(y, bool):
+        return None
+    if not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+        return None
+    if not math.isfinite(x) or not math.isfinite(y):
+        return None
+    if abs(x) > 1_000_000 or abs(y) > 1_000_000:
+        return None
+    return {"x": int(round(x)), "y": int(round(y))}
+
+
+def _canvas_pref(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    routes, models = value.get("routes"), value.get("models")
+    if not isinstance(routes, list) or not isinstance(models, list):
+        return None
+    if len(routes) > 5000 or len(models) > 5000:
+        return None
+    out_routes = []
+    for item in routes:
+        if not isinstance(item, dict):
+            return None
+        pattern = item.get("pattern")
+        pos = _position_pref(item)
+        if not isinstance(pattern, str) or pos is None:
+            return None
+        out_routes.append({"pattern": pattern, **pos})
+    out_models = []
+    for item in models:
+        if not isinstance(item, dict):
+            return None
+        route, provider, model = item.get("route"), item.get("provider"), item.get("model")
+        pos = _position_pref(item)
+        if not all(isinstance(v, str) for v in (route, provider, model)) or pos is None:
+            return None
+        out_models.append({
+            "route": route, "provider": provider, "model": model, **pos,
+        })
+    return {"routes": out_routes, "models": out_models}
+
+
 async def ui_save(request: Request):
     path = _config_path(request)
     if not path:
@@ -392,6 +437,11 @@ async def ui_save(request: Request):
             if pref is None:
                 return _fail(f"'{key}' must be {{'color': '#rrggbb', 'opacity': 0-100}}")
             ui[key] = pref
+    if "canvas" in body:
+        canvas = _canvas_pref(body.get("canvas"))
+        if canvas is None:
+            return _fail("'canvas' must be {'routes': [...], 'models': [...]} with numeric x/y")
+        ui["canvas"] = canvas
     try:
         _atomic_text(_ui_path(path), json.dumps(ui, ensure_ascii=False, indent=2))
     except Exception as exc:
@@ -434,6 +484,8 @@ button:disabled{opacity:.5;cursor:not-allowed}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 button.primary:hover:not(:disabled){filter:brightness(1.05)}
 button.danger{color:var(--bad)}
+button.dlg-danger{background:var(--bad);border-color:var(--bad);color:#fff}
+button.dlg-danger:hover:not(:disabled){border-color:var(--bad);filter:brightness(1.05)}
 button.tiny{padding:2px 8px;line-height:1.2}
 @keyframes apply-breathe{
   0%,100%{border-color:var(--accent);box-shadow:0 0 0 0 rgba(37,99,235,.55)}
@@ -495,6 +547,8 @@ dialog::backdrop{background:rgba(0,0,0,.4)}
 dialog h3{margin:0 0 12px;font-size:15px}
 dialog label{display:block;margin:10px 0 2px;color:var(--dim);font-size:12px}
 dialog .field{display:flex;gap:8px;align-items:center;margin-top:14px}
+#app-dialog{width:min(420px,92vw)}
+#app-dialog-msg{white-space:pre-wrap;line-height:1.6;font-size:13px}
 dialog input[type=text],dialog select{width:100%}
 .frow{display:flex;gap:8px;margin-top:16px;justify-content:flex-end}
 .cv-wrap{display:flex;gap:0;height:calc(100vh - 100px);min-height:520px}
@@ -504,12 +558,10 @@ border-radius:12px;padding:10px;overflow:hidden;display:flex;flex-direction:colu
 #pal-splitter::after{content:"";position:absolute;left:5px;top:0;bottom:0;width:2px;
 border-radius:1px;background:var(--line)}
 #pal-splitter:hover::after,#pal-splitter.dragging::after{background:var(--accent)}
-.palette-head{flex:none;display:flex;align-items:center;gap:8px;margin-bottom:8px}
-.palette-title{flex:1;min-width:0;font-weight:600;font-size:13px}
-#apply-providers{flex:none;padding:3px 8px;font-size:11px}
+.palette-head{flex:none;display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;margin-bottom:8px}
+.palette-title{flex:1 1 140px;min-width:0;font-weight:600;font-size:13px}
+#apply-providers,#add-provider{flex:none;padding:3px 8px;font-size:11px}
 #palette-list{flex:1;min-height:0;overflow:auto;padding-right:2px}
-.palette-footer{flex:none;padding-top:8px;margin-top:8px;border-top:1px solid var(--line)}
-#add-provider{width:100%;padding:6px 8px;font-size:12px;font-weight:600}
 .pgroup{margin-bottom:8px;padding:6px 7px;border:1px solid var(--line);border-radius:10px;
 background:var(--card)}
 .pgroup-head{display:flex;align-items:center;gap:4px;min-width:0}
@@ -519,7 +571,8 @@ font-size:12px;font-weight:600}
 .pgroup-meta{font-size:10px;color:var(--dim);margin:1px 0 5px;overflow:hidden;
 text-overflow:ellipsis;white-space:nowrap}
 .pmini{padding:1px 5px;font-size:10px;line-height:1.4;border-radius:5px}
-.pmini.danger{color:var(--bad)}
+.pmini.danger{background:var(--bad);border-color:var(--bad);color:#fff}
+.pmini.danger:hover:not(:disabled){background:var(--bad);border-color:var(--bad);filter:brightness(1.08)}
 .pitem-wrap{margin:4px 0}
 .pitem{display:flex;align-items:center;gap:4px;padding:4px 6px;border:1px solid var(--line);
 border-radius:8px;background:var(--chip);font-size:12px;font-family:ui-monospace,Menlo,monospace;
@@ -610,12 +663,10 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
     <aside id="palette">
       <div class="palette-head">
         <div class="palette-title">Providers / 模型 <span class="dim">（拖到画布）</span></div>
+        <button id="add-provider" type="button">＋ 添加 provider</button>
         <button id="apply-providers" type="button" class="primary" disabled>应用</button>
       </div>
       <div id="palette-list"></div>
-      <div class="palette-footer">
-        <button id="add-provider" type="button">＋ 添加 provider</button>
-      </div>
     </aside>
     <div id="pal-splitter" title="拖动调整模型列表宽度"></div>
     <div id="canvas">
@@ -630,7 +681,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
         <div class="cv-group help">
           <button class="help-btn" type="button" data-act="strategy-help" title="路由策略帮助">路由策略帮助</button>
         </div>
-        <span id="cv-hint">左侧拖模型到画布；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序</span>
+        <span id="cv-hint">左侧拖模型到画布；拖路由带模型（Shift 只拖路由）；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序</span>
       </div>
       <div class="cv-float">
         <label class="z-slider" title="缩放（50%–200%）">
@@ -695,6 +746,15 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
   </div>
 </dialog>
 
+<dialog id="app-dialog">
+  <h3 id="app-dialog-title">提示</h3>
+  <div id="app-dialog-msg"></div>
+  <div class="frow">
+    <button id="app-dialog-cancel" type="button">取消</button>
+    <button id="app-dialog-ok" type="button" class="primary">确定</button>
+  </div>
+</dialog>
+
 <dialog id="strategy-help">
   <h3>路由策略说明</h3>
   <div class="help-list">
@@ -739,6 +799,33 @@ async function api(path, body){
 function showStatus(msg, isErr){
   const el = $('#status'); el.textContent = msg; el.className = isErr ? 'err' : '';
 }
+let appDialogResolve = null;
+function uiDialog(opts){
+  const d = $('#app-dialog');
+  const ok = $('#app-dialog-ok');
+  $('#app-dialog-title').textContent = opts.title || '提示';
+  $('#app-dialog-msg').textContent = opts.message || '';
+  ok.textContent = opts.okText || '确定';
+  ok.className = opts.danger ? 'dlg-danger' : 'primary';
+  const cancel = $('#app-dialog-cancel');
+  cancel.textContent = opts.cancelText || '取消';
+  cancel.hidden = !!opts.alert;
+  d.returnValue = '';
+  return new Promise(resolve => { appDialogResolve = resolve; d.showModal(); });
+}
+function uiAlert(message, opts){
+  return uiDialog(Object.assign({message, okText:'知道了', alert:true}, opts)).then(() => undefined);
+}
+function uiConfirm(message, opts){
+  return uiDialog(Object.assign({message, okText:'确定', cancelText:'取消'}, opts));
+}
+$('#app-dialog-ok').onclick = () => $('#app-dialog').close('ok');
+$('#app-dialog-cancel').onclick = () => $('#app-dialog').close('cancel');
+$('#app-dialog').addEventListener('close', () => {
+  const resolve = appDialogResolve;
+  appDialogResolve = null;
+  if (resolve) resolve($('#app-dialog').returnValue === 'ok');
+});
 function testFailReason(status, raw){
   const s = String(raw || '').toLowerCase();
   let cat = '';
@@ -785,7 +872,67 @@ function normalize(){
   });
   state.graph = g;
   state.linkingRouteId = null;
-  layoutGraph();
+  if (!restoreCanvasPositions(savedCanvas)) packGraph();
+}
+let savedCanvas = null;
+function restoreCanvasPositions(saved){
+  if (!saved || !Array.isArray(saved.routes) || !Array.isArray(saved.models)) return false;
+  const routeQueues = new Map();
+  for (const s of saved.routes){
+    const k = String(s.pattern || '');
+    if (!routeQueues.has(k)) routeQueues.set(k, []);
+    routeQueues.get(k).push(s);
+  }
+  let ok = true;
+  for (const r of state.graph.routes){
+    const q = routeQueues.get(r.pattern || '');
+    const pos = q && q.shift();
+    if (pos && typeof pos.x === 'number' && typeof pos.y === 'number'){
+      r.x = pos.x; r.y = pos.y;
+    } else ok = false;
+  }
+  const modelQueues = new Map();
+  for (const s of saved.models){
+    const k = [s.route || '', s.provider || '', s.model || ''].join('\u0000');
+    if (!modelQueues.has(k)) modelQueues.set(k, []);
+    modelQueues.get(k).push(s);
+  }
+  for (const m of state.graph.models){
+    const r = state.graph.routes.find(x => x.id === m.routeId);
+    const k = [r ? (r.pattern || '') : '', m.provider || '', m.model || ''].join('\u0000');
+    const q = modelQueues.get(k);
+    const pos = q && q.shift();
+    if (pos && typeof pos.x === 'number' && typeof pos.y === 'number'){
+      m.x = pos.x; m.y = pos.y;
+    } else ok = false;
+  }
+  return ok;
+}
+function canvasPositions(){
+  return {
+    routes: state.graph.routes.map(r => ({
+      pattern: r.pattern || '', x: Math.round(r.x), y: Math.round(r.y),
+    })),
+    models: state.graph.models.map(m => {
+      const r = state.graph.routes.find(x => x.id === m.routeId);
+      return {
+        route: r ? (r.pattern || '') : '', provider: m.provider || '', model: m.model || '',
+        x: Math.round(m.x), y: Math.round(m.y),
+      };
+    }),
+  };
+}
+function saveCanvasPositions(){
+  if (!state.graph) return;
+  api('/config/api/ui', {canvas: canvasPositions()});
+}
+let canvasSaveTimer = null;
+function scheduleCanvasSave(){
+  clearTimeout(canvasSaveTimer);
+  canvasSaveTimer = setTimeout(() => {
+    canvasSaveTimer = null;
+    saveCanvasPositions();
+  }, 400);
 }
 
 /* ---------- rendering ---------- */
@@ -838,7 +985,7 @@ function renderPalette(){
           <button class="pmini" type="button" data-act="test-all" data-provider="${i}"
             title="测试 ${esc(p.name)} 的全部模型"${allTesting || !p.models.length ? ' disabled' : ''}>${allTesting ? '…' : '测全部'}</button>
           <button class="pmini" type="button" data-act="edit" data-provider="${i}" title="编辑 provider">编辑</button>
-          <button class="pmini danger" type="button" data-act="del" data-provider="${i}" title="删除 provider">×</button>
+          <button class="pmini danger" type="button" data-act="del" data-provider="${i}" title="删除 provider">删除</button>
         </span>
       </div>
       <div class="pgroup-meta" title="${esc(metaTitle)}">${esc(p.wire)} · ${p.keys.length} key</div>
@@ -889,7 +1036,7 @@ function renderRoutes(){
   const hint = $('#cv-hint');
   if (hint) hint.textContent = state.linkingRouteId
     ? '点击一个模型卡片完成连线（Esc 取消）'
-    : '左侧拖模型到画布；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序';
+    : '左侧拖模型到画布；拖路由带模型（Shift 只拖路由）；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序';
   const routeHtml = state.graph.routes.map(r => `
     <div class="cnode route${state.linkingRouteId === r.id ? ' linking' : ''}" data-id="${r.id}" data-kind="route"
          style="left:${r.x}px;top:${r.y}px">
@@ -931,6 +1078,7 @@ function renderRoutes(){
   $('#nodes').innerHTML = routeHtml + modelHtml;
   applyView();
   drawEdges();
+  scheduleCanvasSave();
 }
 function renderAll(){ renderRoutes(); }
 
@@ -990,10 +1138,10 @@ function connectModel(routeId, modelId){
   renderRoutes(); scheduleDraft('routes');
   showStatus(`已连线：${m.provider} / ${m.model}`);
 }
-function delRoute(id){
+async function delRoute(id){
   const r = state.graph.routes.find(x => x.id === id);
   if (!r) return;
-  if (!confirm(`删除路由 ${r.pattern || '(未命名)'}？`)) return;
+  if (!(await uiConfirm(`删除路由 ${r.pattern || '(未命名)'}？`, {title:'删除路由', okText:'删除', danger:true}))) return;
   state.graph.routes = state.graph.routes.filter(x => x.id !== id);
   state.graph.models.forEach(m => { if (m.routeId === id) m.routeId = null; });
   renderRoutes(); scheduleDraft('routes');
@@ -1078,7 +1226,7 @@ $('#canvas').addEventListener('pointerdown', e => {
       : state.graph.models.find(m => m.id === node.dataset.id);
     if (!item) return;
     const members = [{item, el: node}];
-    if (isRoute && e.shiftKey){
+    if (isRoute && !e.shiftKey){
       for (const m of state.graph.models){
         if (m.routeId !== item.id) continue;
         const el = $(`.cnode.model[data-id="${m.id}"]`);
@@ -1123,7 +1271,7 @@ document.addEventListener('pointermove', e => {
 });
 document.addEventListener('pointerup', e => {
   if (connecting) finishConnect(e);
-  if (dragging) dragging = null;
+  if (dragging){ dragging = null; saveCanvasPositions(); }
   if (panning){ panning = null; $('#canvas').classList.remove('panning'); }
 });
 document.addEventListener('keydown', e => {
@@ -1186,7 +1334,7 @@ function modelCardHeight(m){
   }
   return h;
 }
-function layoutGraph(){
+function packGraph(){
   const canvas = $('#canvas');
   const cw = (canvas && canvas.clientWidth) || Math.max(600, window.innerWidth - 320);
   const ch = (canvas && canvas.clientHeight) || Math.max(400, window.innerHeight - 160);
@@ -1215,6 +1363,69 @@ function layoutGraph(){
   for (const m of state.graph.models){
     if (m.routeId && state.graph.routes.some(r => r.id === m.routeId)) continue;
     place(modelCardHeight(m), (x, gy) => { m.x = x; m.y = gy; });
+  }
+}
+function layoutGraph(){
+  const snap = v => Math.round(v / 20) * 20;
+  const cluster = (items, valFn, tol) => {
+    const out = [];
+    for (const it of items.slice().sort((a, b) => valFn(a) - valFn(b))){
+      const v = valFn(it);
+      const last = out[out.length - 1];
+      if (last && v - last.anchor <= tol){ last.items.push(it); last.sum += v; }
+      else out.push({anchor: v, sum: v, items: [it]});
+    }
+    for (const c of out) c.center = c.sum / c.items.length;
+    return out;
+  };
+  const routes = state.graph.routes;
+  const rowY = new Map();
+  for (const rc of cluster(routes, r => r.y, 60)){
+    const y = Math.max(72, snap(rc.center));
+    for (const r of rc.items) rowY.set(r, y);
+  }
+  const colX = new Map();
+  let prevX = null;
+  for (const cc of cluster(routes, r => r.x, 240)){
+    let x = Math.max(40, snap(cc.center));
+    if (prevX !== null) x = Math.max(x, prevX + 600);
+    prevX = x;
+    for (const r of cc.items) colX.set(r, x);
+  }
+  const columns = new Map();
+  for (const r of routes){
+    const x = colX.get(r);
+    if (!columns.has(x)) columns.set(x, []);
+    columns.get(x).push(r);
+  }
+  for (const [x, rs] of columns){
+    rs.sort((a, b) => a.y - b.y || routes.indexOf(a) - routes.indexOf(b));
+    let prevBottom = -Infinity;
+    for (const r of rs){
+      const ms = state.graph.models.filter(m => m.routeId === r.id);
+      const modelsH = ms.reduce((s, m) => s + modelCardHeight(m) + 14, 0);
+      let y = rowY.get(r);
+      if (prevBottom !== -Infinity) y = Math.max(y, prevBottom + 16);
+      r.x = x; r.y = y;
+      let cy = y;
+      for (const m of ms){
+        m.x = x + 320; m.y = cy;
+        cy += modelCardHeight(m) + 14;
+      }
+      prevBottom = y + Math.max(140, modelsH);
+    }
+  }
+  const unlinked = state.graph.models.filter(m =>
+    !m.routeId || !routes.some(r => r.id === m.routeId));
+  for (const uc of cluster(unlinked, m => m.x, 120)){
+    const x = Math.max(40, snap(uc.center));
+    const ms = uc.items.slice().sort((a, b) =>
+      a.y - b.y || state.graph.models.indexOf(a) - state.graph.models.indexOf(b));
+    let y = Math.max(72, snap(ms[0].y));
+    for (const m of ms){
+      m.x = x; m.y = y;
+      y += modelCardHeight(m) + 14;
+    }
   }
 }
 async function probeTarget(m){
@@ -1300,6 +1511,7 @@ function autoLayout(){
   state.autoLaid = true;
   state.view = {pan: {x: 40, y: 20}, zoom: 1};
   renderRoutes();
+  saveCanvasPositions();
   showStatus('已自动布局');
 }
 $('#auto-layout').onclick = autoLayout;
@@ -1345,11 +1557,11 @@ $('#canvas').addEventListener('drop', e => {
     ? `已添加并连线：${payload.provider} / ${payload.model}`
     : `已添加模型卡片：${payload.provider} / ${payload.model}（拖路由圆点连线）`);
 });
-function delProvider(i){
+async function delProvider(i){
   const p = state.providers[i];
   const refs = providerRefs(p.name);
-  if (refs.length){ alert(`“${p.name}” 仍被这些路由引用，不能删除：\\n${refs.join(', ')}`); return; }
-  if (!confirm(`删除 provider “${p.name}”？（写入草稿，应用后才生效）`)) return;
+  if (refs.length){ await uiAlert(`“${p.name}” 仍被这些路由引用，不能删除：\\n${refs.join(', ')}`, {title:'无法删除'}); return; }
+  if (!(await uiConfirm(`删除 provider “${p.name}”？（写入草稿，应用后才生效）`, {title:'删除 provider', okText:'删除', danger:true}))) return;
   state.providers.splice(i, 1);
   delete state.raw.providers[p.name];
   renderAll(); scheduleDraft('providers');
@@ -1427,7 +1639,7 @@ $('#f-test').onclick = async () => {
   const keys = lines('#f-keys');
   const base_url = $('#f-base').value.trim().replace(/\\/$/, '');
   const wire = $('#f-wire').value;
-  if (!base_url || !keys.length){ alert('先填 base_url 和一条 api_key'); return; }
+  if (!base_url || !keys.length){ await uiAlert('先填 base_url 和一条 api_key'); return; }
   $('#f-result').textContent = '测试中…';
   const r = await api('/config/api/provider/test', {base_url, api_key:keys[0], wire});
   $('#f-result').textContent = (r.ok ? '✅ ' : '❌ ') + (r.message || r.error || '');
@@ -1452,20 +1664,20 @@ function renameProviderRefs(oldName, newName){
   state.graph.routes.forEach(v => fix(v._orig));
   state.graph.models.forEach(m => { if (m.provider === oldName) m.provider = newName; });
 }
-$('#f-save').onclick = () => {
+$('#f-save').onclick = async () => {
   const name = $('#f-name').value.trim();
   const base = $('#f-base').value.trim();
   const wire = $('#f-wire').value;
   const keys = lines('#f-keys');
   const models = lines('#f-models');
-  if (!name || !base || !keys.length){ alert('名称、base_url、至少一条 api_key 必填'); return; }
+  if (!name || !base || !keys.length){ await uiAlert('名称、base_url、至少一条 api_key 必填'); return; }
   if (editing === null && state.providers.some(p => p.name === name)){
-    alert('同名 provider 已存在'); return;
+    await uiAlert('同名 provider 已存在'); return;
   }
   const oldName = editing === null ? null : state.providers[editing].name;
   if (oldName !== null && name !== oldName){
     if (state.providers.some((p, idx) => idx !== editing && p.name === name)){
-      alert('同名 provider 已存在'); return;
+      await uiAlert('同名 provider 已存在'); return;
     }
     const next = {};
     for (const [k, v] of Object.entries(state.raw.providers || {})){
@@ -1541,14 +1753,14 @@ document.addEventListener('visibilitychange', () => {
 function buildRoutes(quiet){
   const out = [];
   for (const v of state.graph.routes){
-    if (!v.pattern && !quiet){ alert('路由 pattern 不能为空'); return null; }
+    if (!v.pattern && !quiet) throw new Error('路由 pattern 不能为空');
     const o = JSON.parse(JSON.stringify(v._orig || {}));
     o.pattern = v.pattern;
     ['provider','model','targets','strategy','preserve_model','active_key'].forEach(k => delete o[k]);
     const ts = state.graph.models.filter(m => m.routeId === v.id)
       .map(t => ({provider:t.provider, model:t.model || '', disabled:!!t.disabled}));
     if (!ts.length){
-      if (!quiet){ alert(`路由 ${v.pattern} 至少需要一个模型连线`); return null; }
+      if (!quiet) throw new Error(`路由 ${v.pattern} 至少需要一个模型连线`);
       o.targets = [];
       if (v.strategy !== 'auto') o.strategy = v.strategy;
       out.push(o); continue;
@@ -1597,6 +1809,7 @@ function applyUi(ui){
     const max = Math.max(260, window.innerWidth - 380);
     $('#palette').style.width = Math.min(max, Math.max(120, w)) + 'px';
   }
+  savedCanvas = ui && ui.canvas ? ui.canvas : null;
   bgPrefs = {
     route_bg: validBgPref(ui && ui.route_bg, BG_DEFAULTS.route_bg),
     model_bg: validBgPref(ui && ui.model_bg, BG_DEFAULTS.model_bg),
@@ -1666,8 +1879,9 @@ async function applyProviders(){
   showStatus(`Provider 已应用${r.backup ? '，备份 ' + r.backup : ''}，约 2 秒后自动生效`);
 }
 async function applyRoutes(){
-  const routes = buildRoutes(false);
-  if (routes === null) return;
+  let routes;
+  try { routes = buildRoutes(false); }
+  catch (e){ await uiAlert(e.message); return; }
   if (!(await flushDraft())) return;
   showStatus('应用中…');
   const r = await api('/config/api/apply', {scope: 'routes', routes});

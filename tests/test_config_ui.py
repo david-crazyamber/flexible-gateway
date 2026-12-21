@@ -282,6 +282,9 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         resp = await self.client.get("/config")
         self.assertEqual(resp.status_code, 200)
         self.assertIn("/config/api/apply", resp.text)
+        self.assertIn('id="app-dialog"', resp.text)
+        self.assertNotIn("alert(", resp.text)
+        self.assertNotIn("confirm(", resp.text)
 
     async def test_draft_save_leaves_live_config_untouched(self):
         before = open(self.path).read()
@@ -412,6 +415,21 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bad.status_code, 400)
         ui = (await self.client.get("/config/api/load")).json()["ui"]
         self.assertEqual(ui["model_bg"], {"color": "#facc15", "opacity": 45})
+
+        resp = await self.client.post("/config/api/ui", json={"canvas": {
+            "routes": [{"pattern": "^a$", "x": 40, "y": 80}],
+            "models": [{"route": "^a$", "provider": "p1", "model": "m1", "x": 360, "y": 80}],
+        }})
+        self.assertEqual(resp.status_code, 200, resp.text)
+        ui = (await self.client.get("/config/api/load")).json()["ui"]
+        self.assertEqual(ui["canvas"]["routes"][0], {"pattern": "^a$", "x": 40, "y": 80})
+        for bad_canvas in (
+            {"routes": "nope", "models": []},
+            {"routes": [{"pattern": "^a$", "x": "1", "y": 2}], "models": []},
+            {"routes": [], "models": [{"route": "^a$", "provider": "p1", "model": "m1", "x": 1}]},
+        ):
+            bad = await self.client.post("/config/api/ui", json={"canvas": bad_canvas})
+            self.assertEqual(bad.status_code, 400)
 
     async def test_post_requires_json_content_type(self):
         resp = await self.client.post(
