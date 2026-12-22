@@ -141,6 +141,47 @@ class StatsStoreTests(unittest.TestCase):
         self.assertEqual(self.store.snapshot(), {})
         self.assertTrue(os.path.exists(self.store.path))
 
+    def test_profile_isolation(self):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self.store.record("^claude-sonnet", "m1", 1, 2, profile="default")
+        self.store.record("^claude-sonnet", "m1", 5, 6, profile="other")
+        self.assertEqual(self.store.snapshot("default")["^claude-sonnet"]["all"]["requests"], 1)
+        self.assertEqual(self.store.snapshot("other")["^claude-sonnet"]["all"]["requests"], 1)
+        self.assertEqual(self.store.snapshot("other")["^claude-sonnet"]["all"]["input_tokens"], 5)
+        self.store.clear("other")
+        self.assertEqual(self.store.snapshot("other"), {})
+        self.assertEqual(self.store.snapshot("default")["^claude-sonnet"]["all"]["requests"], 1)
+
+    def test_old_db_without_profile_column_migrates(self):
+        import sqlite3
+
+        self.store.close()
+        os.remove(self.store.path)
+        conn = sqlite3.connect(self.store.path)
+        conn.execute(
+            "CREATE TABLE events (ts INTEGER NOT NULL, day TEXT NOT NULL, pattern TEXT NOT NULL, "
+            "model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, "
+            "output_tokens INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute(
+            "CREATE INDEX idx_events_pattern_ts ON events(pattern, ts)"
+        )
+        conn.execute(
+            "INSERT INTO events (ts, day, pattern, model, input_tokens, output_tokens) "
+            "VALUES (1700000000, '2024-01-01', '^claude-sonnet', 'm1', 7, 8)"
+        )
+        conn.commit()
+        conn.close()
+        store = StatsStore(self.store.path)
+        try:
+            entry = store.snapshot()["^claude-sonnet"]
+            self.assertEqual(entry["all"]["requests"], 1)
+            self.assertEqual(entry["all"]["input_tokens"], 7)
+            store.record("^claude-sonnet", "m1", 1, 1, profile="other")
+            self.assertEqual(store.snapshot("other")["^claude-sonnet"]["all"]["requests"], 1)
+        finally:
+            store.close()
+
     def test_file_permissions_0600(self):
         mode = stat.S_IMODE(os.stat(self.store.path).st_mode)
         self.assertEqual(mode, 0o600)
@@ -283,6 +324,30 @@ class StatsEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/config/api/stats", resp.text)
         self.assertIn('id="stats-dialog"', resp.text)
         self.assertIn('id="global-stats"', resp.text)
+
+    async def test_snapshot_scoped_to_current_profile(self):
+        self.app.state.stats.record("^claude-sonnet", "m1", 3, 4)
+        self.app.state.stats.record("^claude-sonnet", "m1", 9, 9, profile="other")
+        resp = await self.client.get("/config/api/stats")
+        entry = resp.json()["routes"]["^claude-sonnet"]
+        self.assertEqual(entry["all"]["requests"], 1)
+        self.assertEqual(entry["all"]["input_tokens"], 3)
+        self.app.state.profile = "other"
+        try:
+            resp = await self.client.get("/config/api/stats")
+            entry = resp.json()["routes"]["^claude-sonnet"]
+            self.assertEqual(entry["all"]["requests"], 1)
+            self.assertEqual(entry["all"]["input_tokens"], 9)
+        finally:
+            self.app.state.profile = "default"
+
+    async def test_clear_scoped_to_current_profile(self):
+        self.app.state.stats.record("^claude-sonnet", "m1", 3, 4)
+        self.app.state.stats.record("^claude-sonnet", "m1", 9, 9, profile="other")
+        resp = await self.client.post("/config/api/stats/clear", json={})
+        self.assertEqual(resp.status_code, 200)
+        snap = self.app.state.stats.snapshot("other")
+        self.assertEqual(snap["^claude-sonnet"]["all"]["requests"], 1)
 
 
 class StatsPathTests(unittest.TestCase):

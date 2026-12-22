@@ -14,7 +14,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from flexgate.config import GatewayConfig, load_config
+from flexgate.config import GatewayConfig, get_default_config_path, load_config
 from flexgate.config_ui import (
     config_load,
     config_page,
@@ -23,6 +23,12 @@ from flexgate.config_ui import (
     draft_save,
     provider_models,
     provider_test,
+    profiles_delete,
+    profiles_export,
+    profiles_import,
+    profiles_list,
+    profiles_new,
+    profiles_switch,
     stats_clear,
     stats_snapshot,
     ui_save,
@@ -31,6 +37,7 @@ from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_pool_request, handle_request
 from flexgate.stats import load_stats
+from flexgate.profile import effective_config_path
 from flexgate.responses import (
     TranslationError,
     responses_request_to_anthropic,
@@ -57,7 +64,39 @@ def _error_json(error_type: str, message: str, status: int) -> JSONResponse:
 
 def _make_record(request: Request):
     stats = getattr(request.app.state, "stats", None)
-    return stats.record if stats is not None else None
+    if stats is None:
+        return None
+    profile = getattr(request.app.state, "profile", "default")
+
+    def record(pattern, model, input_tokens=0, output_tokens=0):
+        stats.record(pattern, model, input_tokens, output_tokens, profile=profile)
+
+    return record
+
+
+def _apply_effective(app, load_file: bool = False) -> bool:
+    """Resolve the active profile marker and sync config/config_path/profile.
+
+    When the effective path or profile name changed, reload that file and
+    update all three (hot switch). Returns True when a reload happened."""
+    base = getattr(app.state, "base_config_path", None)
+    if not base:
+        return False
+    effective, name = effective_config_path(base)
+    same = (
+        getattr(app.state, "config_path", None) == effective
+        and getattr(app.state, "profile", None) == name
+    )
+    if same and not load_file:
+        return False
+    new_config = _load_new_config(effective)
+    if new_config is None:
+        return False
+    app.state.config = new_config
+    app.state.config_path = effective
+    app.state.profile = name
+    logger.info("Config reloaded for profile %s", name)
+    return True
 
 
 async def messages(request: Request) -> JSONResponse:
@@ -215,47 +254,44 @@ def _load_new_config(config_path: str) -> GatewayConfig | None:
 CONFIG_WATCH_INTERVAL = 2.0
 
 
-async def _watch_config(app, config_path: str | None) -> None:
-    last_mtime: float | None = None
-    if config_path:
-        try:
-            last_mtime = os.path.getmtime(config_path)
-        except OSError:
-            pass
+async def _watch_config(app, base_config_path: str | None) -> None:
+    last = None  # (effective_path, mtime)
     while True:
         await asyncio.sleep(CONFIG_WATCH_INTERVAL)
         try:
-            if not config_path:
+            if not base_config_path:
                 continue
+            effective, _name = effective_config_path(base_config_path)
             try:
-                mtime = os.path.getmtime(config_path)
+                mtime = os.path.getmtime(effective)
             except OSError:
                 continue
-            if last_mtime is None:
-                last_mtime = mtime
+            if last == (effective, mtime):
                 continue
-            if mtime == last_mtime:
-                continue
-            new_config = _load_new_config(config_path)
-            if new_config is not None:
-                app.state.config = new_config
-                logger.info("Config auto-reloaded (file changed)")
+            last = (effective, mtime)
+            # Path change = profile switch (marker edited); same path with a
+            # new mtime = file edit. Either way reload the effective config.
+            _apply_effective(app, load_file=effective == getattr(app.state, "config_path", None))
             # Advance the marker even on failure so a broken file logs once,
             # not every poll; the corrected save rewrites the file (new mtime)
             # and reloads again.
-            last_mtime = mtime
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("Config watcher error")
 
 
-def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlette:
+def create_app(
+    config: GatewayConfig,
+    config_path: str | None = None,
+    base_config_path: str | None = None,
+    profile: str = "default",
+) -> Starlette:
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=10, read=3600, write=10, pool=10),
     )
     scheduler = QuotaScheduler()
-    stats = load_stats(config_path) if config_path else None
+    stats = load_stats(base_config_path or config_path) if (base_config_path or config_path) else None
 
     routes = [
         Route("/v1/messages", messages, methods=["POST"]),
@@ -273,6 +309,12 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
         Route("/config/api/ui", ui_save, methods=["POST"]),
         Route("/config/api/stats", stats_snapshot, methods=["GET"]),
         Route("/config/api/stats/clear", stats_clear, methods=["POST"]),
+        Route("/config/api/profiles", profiles_list, methods=["GET"]),
+        Route("/config/api/profiles/switch", profiles_switch, methods=["POST"]),
+        Route("/config/api/profiles/new", profiles_new, methods=["POST"]),
+        Route("/config/api/profiles/delete", profiles_delete, methods=["POST"]),
+        Route("/config/api/profiles/export", profiles_export, methods=["POST"]),
+        Route("/config/api/profiles/import", profiles_import, methods=["POST"]),
         # Catch-all last: structured, reasoned errors for anything unsupported.
         Route(
             "/{path:path}",
@@ -285,13 +327,12 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
         app.state.config = config
         app.state.client = client
         app.state.scheduler = scheduler
-        watcher = asyncio.create_task(_watch_config(app, config_path))
+        app.state.profile = profile
+        watcher = asyncio.create_task(_watch_config(app, base_config_path))
 
         def _handle_sigusr1(signum, frame):
-            new_config = _load_new_config(config_path)
-            if new_config is not None:
-                app.state.config = new_config
-                logger.info("Config reloaded via SIGUSR1")
+            # Marker may have changed (profile switch) or the file itself.
+            _apply_effective(app, load_file=True)
 
         signal.signal(signal.SIGUSR1, _handle_sigusr1)
         try:
@@ -307,5 +348,8 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
     app.state.config = config
     app.state.scheduler = scheduler
     app.state.stats = stats
+    app.state.base_config_path = base_config_path or config_path
     app.state.config_path = config_path
+    app.state.profile = profile
+    app.state.reload_effective = lambda: _apply_effective(app, load_file=True)
     return app

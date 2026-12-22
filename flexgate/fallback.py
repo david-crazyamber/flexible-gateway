@@ -33,6 +33,12 @@ SUPPORTED_ROUTES = (
     "GET /config",
     "GET /config/api/stats",
     "POST /config/api/stats/clear",
+    "GET /config/api/profiles",
+    "POST /config/api/profiles/switch",
+    "POST /config/api/profiles/new",
+    "POST /config/api/profiles/delete",
+    "POST /config/api/profiles/export",
+    "POST /config/api/profiles/import",
 )
 
 

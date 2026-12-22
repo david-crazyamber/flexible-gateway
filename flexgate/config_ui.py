@@ -15,6 +15,7 @@ send that, and no CORS headers are served, so browsers block CSRF writes.
 
 from __future__ import annotations
 
+import base64
 import glob
 import json
 import math
@@ -31,6 +32,16 @@ from starlette.responses import HTMLResponse, JSONResponse
 from flexgate.config import ApiKey, ProviderConfig, load_config
 from flexgate.healthcheck import _check_one
 from flexgate.migrate import CURRENT_CONFIG_VERSION, read_raw_config
+from flexgate.profile import (
+    decrypt_profile,
+    encrypt_profile,
+    list_profiles,
+    profile_path,
+    read_profile,
+    save_profile,
+    set_active,
+    validate_name,
+)
 
 BACKUP_KEEP = 5
 
@@ -455,7 +466,8 @@ async def stats_snapshot(request: Request):
         return JSONResponse({"ok": True, "routes": {}})
     config = getattr(request.app.state, "config", None)
     patterns = [r.pattern.pattern for r in getattr(config, "routes", [])]
-    return JSONResponse({"ok": True, "routes": stats.snapshot(patterns)})
+    profile = getattr(request.app.state, "profile", "default")
+    return JSONResponse({"ok": True, "routes": stats.snapshot(profile, patterns)})
 
 
 async def stats_clear(request: Request):
@@ -466,8 +478,196 @@ async def stats_clear(request: Request):
         return _fail("body must be a JSON object")
     stats = getattr(request.app.state, "stats", None)
     if stats is not None:
-        stats.clear()
+        stats.clear(getattr(request.app.state, "profile", "default"))
     return JSONResponse({"ok": True})
+
+
+def _base_path(request: Request) -> str | None:
+    return getattr(request.app.state, "base_config_path", None) or _config_path(request)
+
+
+async def profiles_list(request: Request):
+    active = getattr(request.app.state, "profile", "default")
+    base = _base_path(request)
+    profiles = [{"name": "default", "builtin": True}]
+    for name in list_profiles(base) if base else []:
+        profiles.append({"name": name, "builtin": False})
+    return JSONResponse({"ok": True, "active": active, "profiles": profiles})
+
+
+def _reload_effective(request: Request) -> JSONResponse | None:
+    reload_fn = getattr(request.app.state, "reload_effective", None)
+    if reload_fn is None:
+        return _fail("server does not support live profile switching", 500)
+    if not reload_fn():
+        return _fail("failed to load the selected profile config", 500)
+    return None
+
+
+async def profiles_switch(request: Request):
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    base = _base_path(request)
+    if not base:
+        return _fail("server was started without a config path", 500)
+    name = body.get("name")
+    if not isinstance(name, str):
+        return _fail("'name' must be a string")
+    if name != "default" and name not in list_profiles(base):
+        return _fail(f"unknown profile {name!r}")
+    set_active(base, None if name == "default" else name)
+    err = _reload_effective(request)
+    if err:
+        return err
+    return JSONResponse({"ok": True, "active": name})
+
+
+async def profiles_new(request: Request):
+    path = _config_path(request)
+    if not path:
+        return _fail("server was started without a config path", 500)
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    try:
+        name = validate_name(str(body.get("name") or ""))
+    except ValueError as exc:
+        return _fail(str(exc))
+    base = _base_path(request)
+    if not base:
+        return _fail("server was started without a config path", 500)
+    if name in list_profiles(base):
+        return _fail(f"profile {name!r} already exists")
+    try:
+        raw = read_raw_config(path)
+    except Exception as exc:
+        return _fail(f"failed to read current config: {exc}", 500)
+    save_profile(base, name, raw)
+    set_active(base, name)
+    err = _reload_effective(request)
+    if err:
+        return err
+    return JSONResponse({"ok": True, "active": name})
+
+
+async def profiles_delete(request: Request):
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    name = body.get("name")
+    if not isinstance(name, str) or name == "default":
+        return _fail("'name' must be a named profile")
+    base = _base_path(request)
+    if not base:
+        return _fail("server was started without a config path", 500)
+    if name not in list_profiles(base):
+        return _fail(f"unknown profile {name!r}")
+    _unlink(profile_path(base, name))
+    if getattr(request.app.state, "profile", None) == name:
+        set_active(base, None)
+        err = _reload_effective(request)
+        if err:
+            return err
+        return JSONResponse({"ok": True, "active": "default"})
+    return JSONResponse({"ok": True})
+
+
+async def profiles_export(request: Request):
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    name = body.get("name")
+    password = body.get("password")
+    if not isinstance(name, str) or not isinstance(password, str) or not password:
+        return _fail("'name' and a non-empty 'password' are required")
+    base = _base_path(request)
+    if not base:
+        return _fail("server was started without a config path", 500)
+    try:
+        if name == "default":
+            path = _config_path(request)
+            if not path:
+                return _fail("server was started without a config path", 500)
+            raw = read_raw_config(path)
+        else:
+            if name not in list_profiles(base):
+                return _fail(f"unknown profile {name!r}")
+            raw = read_profile(base, name)
+    except Exception as exc:
+        return _fail(f"failed to read profile: {exc}", 500)
+    payload = dict(raw)
+    payload.pop("config_version", None)
+    payload["profile_name"] = name
+    payload["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    try:
+        data = encrypt_profile(payload, password)
+    except Exception as exc:
+        return _fail(f"failed to encrypt: {exc}", 500)
+    return JSONResponse({
+        "ok": True,
+        "filename": f"{name}.flexgate-profile",
+        "data_b64": base64.b64encode(data).decode("ascii"),
+    })
+
+
+async def profiles_import(request: Request):
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    password = body.get("password")
+    data_b64 = body.get("data_b64")
+    if not isinstance(password, str) or not isinstance(data_b64, str):
+        return _fail("'password' and 'data_b64' are required")
+    try:
+        data = base64.b64decode(data_b64, validate=True)
+    except Exception:
+        return _fail("'data_b64' is not valid base64")
+    try:
+        payload = decrypt_profile(data, password)
+    except ValueError as exc:
+        return _fail(str(exc))
+    export_name = payload.pop("profile_name", None)
+    payload.pop("exported_at", None)
+    name = body.get("name")
+    if name is not None:
+        try:
+            name = validate_name(str(name))
+        except ValueError as exc:
+            return _fail(str(exc))
+    else:
+        if not isinstance(export_name, str) or not export_name or export_name.lower() == "default":
+            return _fail("the export has no usable profile name; pass 'name'")
+        try:
+            name = validate_name(export_name)
+        except ValueError as exc:
+            return _fail(str(exc))
+    base = _base_path(request)
+    if not base:
+        return _fail("server was started without a config path", 500)
+    if name in list_profiles(base):
+        return _fail(f"profile {name!r} already exists")
+    tmp = f"{base}.tmp-{time.time_ns()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
+        load_config(tmp)
+    except Exception as exc:
+        return _fail(f"config rejected: {exc}", 400)
+    finally:
+        _unlink(tmp)
+    save_profile(base, name, payload)
+    return JSONResponse({"ok": True, "name": name})
 
 
 def _unlink(path: str) -> None:
@@ -496,6 +696,8 @@ background:var(--bg);color:var(--fg)}
 header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;
 padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line)}
 header h1{font-size:16px;margin:0;font-weight:600}
+.profile-bar{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
+.profile-bar select{font-size:12px;padding:3px 6px;max-width:180px}
 #status{margin-left:auto;text-align:right}
 main{padding:12px 16px 16px;width:100%}
 button{font:inherit;padding:6px 12px;border:1px solid var(--line);border-radius:8px;
@@ -704,6 +906,14 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
 <header>
   <h1>flexgate 配置</h1>
   <span id="status"></span>
+  <div class="profile-bar">
+    <label for="profile-select">Profile</label>
+    <select id="profile-select" title="切换 profile（整套 providers/路由，含 API key）"></select>
+    <button id="profile-new" type="button" title="把当前配置复制成新 profile 并切换">新建</button>
+    <button id="profile-import" type="button" title="导入 .flexgate-profile 或明文 YAML">导入</button>
+    <button id="profile-export" type="button" title="导出当前或指定 profile（密码加密）">导出</button>
+    <button id="profile-delete" type="button" title="删除当前选中的 profile">删除</button>
+  </div>
 </header>
 <main>
   <div class="cv-wrap">
@@ -749,6 +959,35 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
     </div>
   </div>
 </main>
+
+<dialog id="profile-dialog">
+  <h3 id="pd-title">新建 profile</h3>
+  <div id="pd-new">
+    <label>名称（1-32 个字母/数字/_/-，不能用 default）</label>
+    <input id="pd-name" type="text" spellcheck="false" autocomplete="off">
+    <p class="dim">把当前 profile 的配置（含 API key）复制成新 profile 并切换过去。</p>
+  </div>
+  <div id="pd-import" hidden>
+    <label>名称（留空则用导出文件里的名字）</label>
+    <input id="pd-import-name" type="text" spellcheck="false" autocomplete="off">
+    <label>密码（解密 .flexgate-profile；明文 YAML 随便填）</label>
+    <input id="pd-import-password" type="password" autocomplete="off">
+    <label>文件（.flexgate-profile 或明文 .yaml）</label>
+    <input id="pd-import-file" type="file" accept=".flexgate-profile,.yaml,.yml">
+  </div>
+  <div id="pd-export" hidden>
+    <label>导出哪个 profile</label>
+    <select id="pd-export-select"></select>
+    <label>密码（导入方凭同一密码解密）</label>
+    <input id="pd-export-password" type="password" autocomplete="off">
+    <label>再输一遍密码</label>
+    <input id="pd-export-password2" type="password" autocomplete="off">
+  </div>
+  <div class="frow">
+    <button id="pd-cancel" type="button">取消</button>
+    <button id="pd-ok" type="button" class="primary">确定</button>
+  </div>
+</dialog>
 
 <dialog id="ui-settings">
   <h3>外观设置</h3>
@@ -2060,9 +2299,109 @@ $('#stats-body').addEventListener('mousemove', e => {
 $('#stats-body').addEventListener('mouseleave', () => { $('#stats-tip').hidden = true; });
 $('#strategy-help-close').onclick = () => $('#strategy-help').close();
 
+/* ---------- profiles ---------- */
+let profileList = [];
+async function loadProfiles(){
+  const r = await api('/config/api/profiles');
+  if (!r.ok) return;
+  profileList = r.profiles || [];
+  const sel = $('#profile-select');
+  sel.innerHTML = '';
+  for (const p of profileList){
+    const opt = document.createElement('option');
+    opt.value = p.name;
+    opt.textContent = p.builtin ? p.name + '（内置）' : p.name;
+    sel.appendChild(opt);
+  }
+  sel.value = r.active || 'default';
+}
+$('#profile-select').onchange = async () => {
+  const name = $('#profile-select').value;
+  if (name === ($('#profile-select').dataset.active || 'default')) return;
+  const r = await api('/config/api/profiles/switch', {name});
+  if (!r.ok){ showStatus('切换失败：' + (r.error || ''), true); await loadProfiles(); return; }
+  location.reload();
+};
+let pdMode = 'new';
+function openProfileDialog(mode){
+  pdMode = mode;
+  $('#pd-new').hidden = mode !== 'new';
+  $('#pd-import').hidden = mode !== 'import';
+  $('#pd-export').hidden = mode !== 'export';
+  $('#pd-title').textContent = {new:'新建 profile', import:'导入 profile', export:'导出 profile'}[mode];
+  if (mode === 'export'){
+    const sel = $('#pd-export-select');
+    sel.innerHTML = '';
+    for (const p of profileList){
+      const opt = document.createElement('option');
+      opt.value = p.name; opt.textContent = p.name;
+      sel.appendChild(opt);
+    }
+    sel.value = $('#profile-select').value;
+    $('#pd-export-password').value = ''; $('#pd-export-password2').value = '';
+  }
+  if (mode === 'new') $('#pd-name').value = '';
+  if (mode === 'import'){ $('#pd-import-name').value = ''; $('#pd-import-password').value = ''; $('#pd-import-file').value = ''; }
+  $('#profile-dialog').showModal();
+}
+$('#profile-new').onclick = () => openProfileDialog('new');
+$('#profile-import').onclick = () => openProfileDialog('import');
+$('#profile-export').onclick = () => openProfileDialog('export');
+$('#pd-cancel').onclick = () => $('#profile-dialog').close();
+$('#pd-ok').onclick = async () => {
+  if (pdMode === 'new'){
+    const name = $('#pd-name').value.trim();
+    if (!name){ await uiAlert('请输入名称'); return; }
+    const r = await api('/config/api/profiles/new', {name});
+    if (!r.ok){ await uiAlert('新建失败：' + (r.error || '')); return; }
+    location.reload();
+  } else if (pdMode === 'import'){
+    const file = $('#pd-import-file').files[0];
+    if (!file){ await uiAlert('请选择文件'); return; }
+    const buf = await file.arrayBuffer();
+    let bin = '';
+    const bytes = new Uint8Array(buf);
+    for (let i = 0; i < bytes.length; i += 0x8000)
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    const body = {password: $('#pd-import-password').value, data_b64: btoa(bin)};
+    const name = $('#pd-import-name').value.trim();
+    if (name) body.name = name;
+    const r = await api('/config/api/profiles/import', body);
+    if (!r.ok){ await uiAlert('导入失败：' + (r.error || '')); return; }
+    $('#profile-dialog').close();
+    await loadProfiles();
+    showStatus('已导入 profile：' + r.name + '（在右上角下拉切换）');
+  } else {
+    const p1 = $('#pd-export-password').value, p2 = $('#pd-export-password2').value;
+    if (!p1){ await uiAlert('请输入密码'); return; }
+    if (p1 !== p2){ await uiAlert('两次密码不一致'); return; }
+    const r = await api('/config/api/profiles/export', {name: $('#pd-export-select').value, password: p1});
+    if (!r.ok){ await uiAlert('导出失败：' + (r.error || '')); return; }
+    const bin = atob(r.data_b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], {type:'application/octet-stream'});
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = r.filename;
+    a.click(); URL.revokeObjectURL(a.href);
+    $('#profile-dialog').close();
+  }
+};
+$('#profile-delete').onclick = async () => {
+  const name = $('#profile-select').value;
+  if (name === 'default'){ await uiAlert('内置 default profile 不能删除'); return; }
+  if (!(await uiConfirm(`删除 profile “${name}”？（不可恢复）`, {title:'删除 profile', okText:'删除', danger:true}))) return;
+  const r = await api('/config/api/profiles/delete', {name});
+  if (!r.ok){ showStatus('删除失败：' + (r.error || ''), true); return; }
+  if (r.active === 'default') location.reload();
+  else await loadProfiles();
+};
+
 /* ---------- boot ---------- */
 (async function boot(){
   showStatus('加载中…');
+  await loadProfiles();
+  $('#profile-select').dataset.active = $('#profile-select').value;
   const data = await reload();
   if (!data) return;
   showStatus(data.has_draft ? '已载入未应用的草稿' : '');
