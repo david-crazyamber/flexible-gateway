@@ -15,6 +15,7 @@ send that, and no CORS headers are served, so browsers block CSRF writes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import glob
 import json
@@ -30,7 +31,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
 from flexgate.config import ApiKey, ProviderConfig, load_config
-from flexgate.healthcheck import _check_one
+from flexgate.healthcheck import _check_one, check_client_styles_async
 from flexgate.migrate import CURRENT_CONFIG_VERSION, read_raw_config
 from flexgate.profile import (
     decrypt_profile,
@@ -169,8 +170,23 @@ async def provider_test(request: Request):
         wire=wire,
     )
     client: httpx.AsyncClient = request.app.state.client
-    result = await _check_one(client, provider, model, timeout=20.0)
-    return JSONResponse({"ok": result.ok, "status": result.status, "message": result.message})
+    if body.get("client"):
+        result, styles = await asyncio.gather(
+            _check_one(client, provider, model, timeout=20.0),
+            check_client_styles_async(client, provider, model, timeout=20.0),
+        )
+        client_results = {
+            name: {"ok": r.ok, "status": r.status, "message": r.message}
+            for name, r in styles.items()
+        }
+    else:
+        result = await _check_one(client, provider, model, timeout=20.0)
+        client_results = None
+    payload = {"ok": result.ok, "status": result.status, "message": result.message}
+    if client_results is not None:
+        payload["client_ok"] = all(r["ok"] for r in client_results.values())
+        payload["client"] = client_results
+    return JSONResponse(payload)
 
 
 def _model_url_candidates(base_url: str, api_key: str, wire: str) -> list[tuple[str, dict[str, str]]]:
@@ -843,7 +859,11 @@ box-shadow:0 2px 6px rgba(0,0,0,.12)}
 box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:grab;user-select:none}
 .cnode.route{width:230px;padding:10px;background:var(--route-bg)}
 .cnode.route.linking{border-color:var(--accent);box-shadow:0 0 0 3px var(--chip)}
-.cnode.model{width:210px;padding:8px 10px;background:var(--model-bg)}
+.cnode.model{width:max-content;min-width:240px;max-width:340px;padding:8px 12px;background:var(--model-bg)}
+.mcheck{display:flex;gap:12px;margin:4px 2px 0}
+.mcheck>span{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mcheck .res-ok,.mcheck .res-bad,.mcheck .res-idle{margin-top:0;font-size:11px}
+.mcheck .res-idle{color:var(--dim)}
 .cnode.model.off{background:var(--off);opacity:.75}
 .node-head{display:flex;align-items:center;gap:6px;margin-bottom:6px}
 .node-head b{font-size:12px;color:var(--dim);font-weight:600}
@@ -884,10 +904,10 @@ position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair
 .color-row span{width:42px;text-align:right;font-size:12px;color:var(--dim)}
 .mhead{display:flex;align-items:center;gap:6px;margin-bottom:4px}
 .mname{flex:1;min-width:0;font-family:ui-monospace,Menlo,monospace;font-size:12px;word-break:break-all}
-.mconn{display:flex;align-items:center;gap:6px;margin-bottom:4px}
-.mconn .sw{margin-left:auto}
 .mprov{display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0}
-.mprov-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dim)}
+.mprov-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dim)}
+.mord{font-size:11px;color:var(--dim);white-space:nowrap;flex:none}
+.mprov .sw{min-width:0;flex:none;margin-left:auto}
 .ord-btns{display:inline-flex;gap:3px;flex:none}
 .ord-btn{width:21px;height:21px;padding:0;border-radius:6px;font-size:12px;font-weight:700;line-height:19px;
 text-align:center;box-shadow:0 1px 2px rgba(0,0,0,.15)}
@@ -1081,7 +1101,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
 <script>
 const $ = (s, el) => (el || document).querySelector(s);
 const state = {raw: null, providers: [], graph: {routes: [], models: []},
-  view: {pan: {x: 40, y: 20}, zoom: 1}, linkingRouteId: null, results: {}, testing: new Set(),
+  view: {pan: {x: 20, y: 20}, zoom: 1}, linkingRouteId: null, results: {}, testing: new Set(),
   testingModels: new Set(), epResults: {}, epTesting: new Set(), routeTesting: new Set(),
   autoLaid: true, dirtyProviders: false, dirtyRoutes: false,
   pendingProviders: false, pendingRoutes: false, globalTesting: false, stats: {}, statsMode: null};
@@ -1147,6 +1167,27 @@ function testFailReason(status, raw){
   else if (status >= 500) cat = '上游服务异常';
   const detail = raw || ('HTTP ' + status);
   return cat ? `${cat}：${detail}` : detail;
+}
+function clientCheckOutcome(r){
+  const styles = r.client || {};
+  const upOk = !!r.ok;
+  const sm = styles.messages, sr = styles.responses;
+  const clientOk = !!(sm && sr && sm.ok && sr.ok);
+  const upMsg = upOk ? 'ok' : testFailReason(r.status, r.message || r.error || '失败');
+  let clientMsg = 'ok';
+  if (!clientOk){
+    const parts = [];
+    if (!sm) parts.push('未返回客户端测试结果');
+    else if (!sm.ok) parts.push('CC方式(/v1/messages)不通：' + testFailReason(sm.status, sm.message || '失败'));
+    if (!sr) parts.push('未返回 Codex 测试结果');
+    else if (!sr.ok) parts.push('Codex方式(/v1/responses)不通：' + testFailReason(sr.status, sr.message || '失败'));
+    clientMsg = parts.join('；');
+  }
+  return {
+    ok: upOk && clientOk,
+    message: upOk ? (clientOk ? 'ok' : clientMsg) : upMsg,
+    upOk, upMsg, clientOk, clientMsg,
+  };
 }
 
 /* ---------- model <-> view ---------- */
@@ -1368,23 +1409,27 @@ function renderRoutes(){
     const order = hasRoute ? sibs.indexOf(m) + 1 : 0;
     const res = state.epResults[m.id];
     const testing = state.epTesting.has(m.id);
-    const resHtml = testing
-      ? '<div class="dim">测试中…</div>'
-      : (res ? `<div class="${res.ok ? 'res-ok' : 'res-bad'}">${res.ok ? '✅ 可用' : '❌ ' + esc(res.message)}</div>` : '');
+    const upText = testing ? '上游测试：测试中…' : (res ? '上游测试：' + (res.upOk ? '✅ 可用' : '❌ ' + (res.upMsg || res.message || '')) : '上游测试：未测试');
+    const clientText = testing ? '客户端测试：测试中…' : (res ? '客户端测试：' + (res.clientOk ? '✅ 可用' : '❌ ' + (res.clientMsg || '')) : '客户端测试：未测试');
+    const resHtml = `<div class="mcheck">
+          <span class="${res && !testing ? (res.upOk ? 'res-ok' : 'res-bad') : 'res-idle'}" title="${esc(upText)}">${esc(upText)}</span>
+          <span class="${res && !testing ? (res.clientOk ? 'res-ok' : 'res-bad') : 'res-idle'}" title="${esc(clientText)}">${esc(clientText)}</span>
+        </div>`;
     return `
     <div class="cnode model${m.disabled ? ' off' : ''}" data-id="${m.id}" data-kind="model"
          style="left:${m.x}px;top:${m.y}px">
       <div class="mhead">
         <div class="mname">${esc(m.model || '（未指定模型）')}</div>
+        <button class="tiny" data-act="test-endpoint" data-id="${m.id}"${testing ? ' disabled' : ''}>测试</button>
         <button class="btn-x" data-act="del-model" data-id="${m.id}" title="移除卡片">×</button>
       </div>
-      <div class="mconn">
-        <button class="tiny" data-act="test-endpoint" data-id="${m.id}"${testing ? ' disabled' : ''}>测试</button>
+      ${resHtml}
+      <div class="mprov">
+        ${hasRoute && sibs.length > 1 ? `<span class="ord-btns"><button class="ord-btn up" type="button" data-act="move-up" data-id="${m.id}" title="上移（更优先）"${order === 1 ? ' disabled' : ''}>↑</button><button class="ord-btn down" type="button" data-act="move-down" data-id="${m.id}" title="下移"${order === sibs.length ? ' disabled' : ''}>↓</button></span>` : ''}
+        <span class="mprov-text" title="${esc(m.provider)}${hasRoute ? '' : ' · 未连接'}">${esc(m.provider)}${hasRoute ? '' : ' · 未连接'}</span>
+        ${hasRoute ? `<span class="mord">顺序 #${order}</span>` : ''}
         <label class="sw" title="连通 / 断线"><input type="checkbox" class="ten" data-id="${m.id}"${m.disabled ? '' : ' checked'}${hasRoute ? '' : ' disabled'}><span>${m.disabled ? '断线' : '连通'}</span></label>
       </div>
-      <div class="mprov">${hasRoute && sibs.length > 1 ? `<span class="ord-btns"><button class="ord-btn up" type="button" data-act="move-up" data-id="${m.id}" title="上移（更优先）"${order === 1 ? ' disabled' : ''}>↑</button><button class="ord-btn down" type="button" data-act="move-down" data-id="${m.id}" title="下移"${order === sibs.length ? ' disabled' : ''}>↓</button></span>` : ''}
-        <span class="mprov-text" title="${esc(m.provider)}${hasRoute ? ` · 顺序 #${order}` : ' · 未连接'}">${esc(m.provider)}${hasRoute ? ` · 顺序 #${order}` : ' · 未连接'}</span></div>
-      ${resHtml}
     </div>`;
   }).join('');
   $('#nodes').innerHTML = routeHtml + modelHtml;
@@ -1682,7 +1727,7 @@ $('#z-slider').addEventListener('input', e => {
   const z = ZOOM_STEPS[Number(e.target.value)];
   if (z) zoomBy(z / state.view.zoom);
 });
-$('#z-reset').onclick = () => { state.view = {pan: {x: 40, y: 20}, zoom: 1}; applyView(); };
+$('#z-reset').onclick = () => { state.view = {pan: {x: 20, y: 20}, zoom: 1}; applyView(); };
 (function(){
   const sp = $('#pal-splitter'), pal = $('#palette');
   if (!sp || !pal) return;
@@ -1711,23 +1756,14 @@ $('#z-reset').onclick = () => { state.view = {pan: {x: 40, y: 20}, zoom: 1}; app
   sp.addEventListener('pointercancel', end);
 })();
 function modelCardHeight(m){
-  let h = 90;
-  const res = state.epResults[m.id];
-  if (res){
-    const text = res.ok ? '✅ 可用' : ('❌ ' + (res.message || ''));
-    const lines = Math.max(1, Math.ceil(text.length / 18));
-    h += (lines + 1) * 17;
-  } else if (state.epTesting.has(m.id)){
-    h += 22;
-  }
-  return h;
+  return 112;
 }
 function packGraph(){
   const canvas = $('#canvas');
   const cw = (canvas && canvas.clientWidth) || Math.max(600, window.innerWidth - 320);
   const ch = (canvas && canvas.clientHeight) || Math.max(400, window.innerHeight - 160);
   const limit = Math.max(280, ch * 0.8);
-  const left = 40, top = 72, gapX = 70, gapY = 16, groupW = 530;
+  const left = 20, top = 72, gapX = 30, gapY = 16, groupW = 660;
   const maxCols = Math.max(1, Math.floor((cw - left - 20 + gapX) / (groupW + gapX)));
   let col = 0, y = top;
   const place = (h, apply) => {
@@ -1776,7 +1812,7 @@ function layoutGraph(){
   let prevX = null;
   for (const cc of cluster(routes, r => r.x, 240)){
     let x = Math.max(40, snap(cc.center));
-    if (prevX !== null) x = Math.max(x, prevX + 600);
+    if (prevX !== null) x = Math.max(x, prevX + 690);
     prevX = x;
     for (const r of cc.items) colX.set(r, x);
   }
@@ -1819,25 +1855,28 @@ function layoutGraph(){
 async function probeTarget(m){
   const p = state.providers.find(x => x.name === m.provider);
   const key = p ? ((p.keys[0] || {}).key || '') : '';
-  if (!p || !p.base_url || !key) return {ok: false, msg: 'provider 缺少 base_url 或 api_key'};
+  if (!p || !p.base_url || !key){
+    const msg = 'provider 缺少 base_url 或 api_key';
+    return {ok: false, upOk: false, upMsg: msg, clientOk: false, clientMsg: msg};
+  }
   state.epTesting.add(m.id);
   renderRoutes();
   const res = await api('/config/api/provider/test',
-    {base_url: p.base_url, api_key: key, wire: p.wire, model: m.model});
+    {base_url: p.base_url, api_key: key, wire: p.wire, model: m.model, client: true});
   state.epTesting.delete(m.id);
-  const ok = !!res.ok;
-  return {ok, msg: ok ? 'ok' : testFailReason(res.status, res.message || res.error || '失败')};
+  return clientCheckOutcome(res);
 }
 async function testEndpoint(id){
   const m = state.graph.models.find(x => x.id === id);
   if (!m) return;
   const route = state.graph.routes.find(r => r.id === m.routeId);
-  const {ok, msg} = await probeTarget(m);
-  state.epResults[id] = {ok, message: msg};
+  const out = await probeTarget(m);
+  state.epResults[id] = out;
   if (state.autoLaid) layoutGraph();
   renderRoutes();
   const prefix = route && route.pattern ? route.pattern + ' → ' : '';
-  showStatus(`${prefix}${m.provider} / ${m.model}: ${ok ? '可用' : '❌ ' + msg}`);
+  const summary = out.ok ? '可用' : `上游${out.upOk ? '可用' : '❌ ' + out.upMsg}；客户端双协议${out.clientOk ? '可用' : '❌ ' + out.clientMsg}`;
+  showStatus(`${prefix}${m.provider} / ${m.model}: ${summary}`);
 }
 async function testRoute(routeId){
   const r = state.graph.routes.find(x => x.id === routeId);
@@ -1849,10 +1888,10 @@ async function testRoute(routeId){
   let failed = 0;
   for (const m of ms){
     if (!state.graph.routes.some(x => x.id === routeId)) break;
-    const {ok, msg} = await probeTarget(m);
-    state.epResults[m.id] = {ok, message: msg};
-    m.disabled = !ok;
-    if (!ok) failed++;
+    const out = await probeTarget(m);
+    state.epResults[m.id] = out;
+    m.disabled = !out.ok;
+    if (!out.ok) failed++;
     if (state.autoLaid) layoutGraph();
     renderRoutes();
   }
@@ -1876,11 +1915,11 @@ async function testAllRoutes(){
       renderRoutes();
       for (const m of ms){
         if (!state.graph.models.some(x => x.id === m.id)) continue;
-        const {ok, msg} = await probeTarget(m);
-        state.epResults[m.id] = {ok, message: msg};
-        m.disabled = !ok;
+        const out = await probeTarget(m);
+        state.epResults[m.id] = out;
+        m.disabled = !out.ok;
         total++;
-        if (!ok) failed++;
+        if (!out.ok) failed++;
         if (state.autoLaid) layoutGraph();
         renderRoutes();
       }
@@ -1897,7 +1936,7 @@ $('#global-test').onclick = testAllRoutes;
 function autoLayout(){
   layoutGraph();
   state.autoLaid = true;
-  state.view = {pan: {x: 40, y: 20}, zoom: 1};
+  state.view = {pan: {x: 20, y: 20}, zoom: 1};
   renderRoutes();
   saveCanvasPositions();
   showStatus('已自动布局');
@@ -1972,8 +2011,7 @@ async function testModel(provName, model){
   const r = await api('/config/api/provider/test',
     {base_url:p.base_url, api_key:key, wire:p.wire, model});
   state.testingModels.delete(mk);
-  state.results[mk] =
-    {ok:!!r.ok, message:r.ok ? 'ok' : testFailReason(r.status, r.message || r.error || '失败')};
+  state.results[mk] = {ok: !!r.ok, message: r.ok ? 'ok' : testFailReason(r.status, r.message || r.error || '失败')};
   renderPalette();
   showStatus(`${provName} / ${model}: ${r.ok ? '✅ 可用' : '❌ ' + state.results[mk].message}`, !r.ok);
   return !!r.ok;

@@ -431,6 +431,39 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
             bad = await self.client.post("/config/api/ui", json={"canvas": bad_canvas})
             self.assertEqual(bad.status_code, 400)
 
+    async def test_provider_test_reports_both_client_styles(self):
+        def handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if "input" not in body:
+                return httpx.Response(400, json={
+                    "error": {"code": "MissingParameter", "message": "missing `input`"},
+                })
+            return httpx.Response(200, json={"id": "r1"})
+
+        mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.app.state.client = mock_client
+        try:
+            resp = await self.client.post("/config/api/provider/test", json={
+                "base_url": "https://ark.example/api/v3", "api_key": "k",
+                "wire": "responses", "model": "doubao-lite", "client": True,
+            })
+            upstream_only = await self.client.post("/config/api/provider/test", json={
+                "base_url": "https://ark.example/api/v3", "api_key": "k",
+                "wire": "responses", "model": "doubao-lite",
+            })
+        finally:
+            await mock_client.aclose()
+        data = resp.json()
+        self.assertTrue(data["ok"])
+        self.assertFalse(data["client_ok"])
+        self.assertFalse(data["client"]["messages"]["ok"])
+        self.assertEqual(data["client"]["messages"]["status"], 400)
+        self.assertTrue(data["client"]["responses"]["ok"])
+        plain = upstream_only.json()
+        self.assertTrue(plain["ok"])
+        self.assertNotIn("client", plain)
+        self.assertNotIn("client_ok", plain)
+
     async def test_post_requires_json_content_type(self):
         resp = await self.client.post(
             "/config/api/apply", content=b"x",

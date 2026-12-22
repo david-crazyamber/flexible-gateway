@@ -33,6 +33,45 @@ logger = logging.getLogger("flexgate.healthcheck")
 # auth path.
 _FALLBACK_TEST_MODEL = "claude-haiku-4-5"
 
+# Minimal bodies the way each client speaks to the gateway: CC via
+# /v1/messages (Anthropic-shaped) and Codex via /v1/responses (Responses-shaped).
+_CLIENT_ANTHROPIC_BODY = {
+    "model": _FALLBACK_TEST_MODEL,
+    "max_tokens": 1,
+    "messages": [{"role": "user", "content": "ping"}],
+}
+_CLIENT_RESPONSES_BODY = {
+    "model": _FALLBACK_TEST_MODEL,
+    "max_output_tokens": 16,
+    "input": "ping",
+}
+
+
+def _parse_error_detail(resp) -> str:
+    """Short human-readable message from a non-200 upstream answer."""
+    detail = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            err = data.get("error", data)
+            if isinstance(err, dict):
+                etype = err.get("type", "")
+                emsg = err.get("message", "")
+                detail = f"{etype}: {emsg}".strip(": ").strip()
+            else:
+                detail = str(err)[:200]
+    except ValueError:
+        text = (resp.text or "").strip()
+        if text:
+            detail = text[:200]
+    return detail
+
+
+def _describe_failure(resp, prefix: str = "") -> str:
+    detail = _parse_error_detail(resp)
+    head = f"{prefix} " if prefix else ""
+    return head + f"HTTP {resp.status_code}" + (f" — {detail}" if detail else "")
+
 
 @dataclass
 class CheckResult:
@@ -153,25 +192,7 @@ async def _check_one(
     if status == 200:
         return CheckResult(provider.name, model, True, status, "ok")
 
-    # Try to extract a structured error message.
-    detail = ""
-    try:
-        data = resp.json()
-        if isinstance(data, dict):
-            err = data.get("error", data)
-            if isinstance(err, dict):
-                etype = err.get("type", "")
-                emsg = err.get("message", "")
-                detail = f"{etype}: {emsg}".strip(": ").strip()
-            else:
-                detail = str(err)[:200]
-    except ValueError:
-        text = (resp.text or "").strip()
-        if text:
-            detail = text[:200]
-
-    message = f"HTTP {status}" + (f" — {detail}" if detail else "")
-
+    message = _describe_failure(resp)
     # 401/403 → auth failure (fatal). 5xx → upstream issue (fatal).
     # 4xx with valid auth (e.g. model-not-found when we used the fallback
     # model) → connection works; report as warning if the route had no
@@ -209,3 +230,72 @@ def check_providers(
 ) -> list[CheckResult]:
     """Synchronously run the connectivity checks."""
     return asyncio.run(check_providers_async(config, timeout))
+
+
+async def check_client_styles_async(
+    client: httpx.AsyncClient,
+    provider: ProviderConfig,
+    model: str | None = None,
+    timeout: float = 20.0,
+) -> dict[str, CheckResult]:
+    """Replay both client protocols against one provider/model exactly the
+    way the gateway forwards them: ``messages`` is what a Claude Code request
+    (/v1/messages) sends upstream, ``responses`` is what a Codex request
+    (/v1/responses) sends upstream. Only a target where BOTH are served is
+    usable from every client — a provider that only speaks one wire fails
+    the other style (e.g. an Anthropic-shaped body is forwarded as-is to a
+    Responses-wire upstream and rejected there).
+    """
+    model_name = model or _FALLBACK_TEST_MODEL
+    styles = ("messages", "responses")
+    if is_placeholder_key(provider.api_key):
+        msg = "api_key looks like a placeholder — edit your config.yaml"
+        return {s: CheckResult(provider.name, model, False, None, msg) for s in styles}
+
+    if provider.wire == "responses":
+        # Both client styles hit {base_url}/responses with Bearer auth; the
+        # messages-style body is NOT translated for responses-wire providers.
+        headers = {
+            "content-type": "application/json",
+            "authorization": f"Bearer {provider.api_key}",
+        }
+        url = f"{provider.base_url}/responses"
+        messages_body = dict(_CLIENT_ANTHROPIC_BODY, model=model_name)
+        responses_body = dict(_CLIENT_RESPONSES_BODY, model=model_name)
+    else:
+        from flexgate.responses import responses_request_to_anthropic
+
+        headers = {
+            "content-type": "application/json",
+            "x-api-key": provider.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        url = f"{provider.base_url}/v1/messages"
+        messages_body = dict(_CLIENT_ANTHROPIC_BODY, model=model_name)
+        responses_body, _ctx = responses_request_to_anthropic(
+            dict(_CLIENT_RESPONSES_BODY, model=model_name), model=model_name,
+        )
+
+    up_client = await get_upstream_client(client, provider)
+
+    async def _probe(label: str, body: dict) -> CheckResult:
+        try:
+            resp = await up_client.post(url, headers=headers, json=body, timeout=timeout)
+        except httpx.ConnectError as exc:
+            return CheckResult(provider.name, model, False, None, f"connect error: {exc}")
+        except httpx.TimeoutException:
+            return CheckResult(provider.name, model, False, None, f"timeout after {timeout:g}s")
+        except httpx.HTTPError as exc:
+            return CheckResult(provider.name, model, False, None, f"{type(exc).__name__}: {exc}")
+        if resp.status_code == 200:
+            return CheckResult(provider.name, model, True, 200, "ok")
+        return CheckResult(
+            provider.name, model, False, resp.status_code,
+            _describe_failure(resp, f"{label}-style"),
+        )
+
+    messages_res, responses_res = await asyncio.gather(
+        _probe("CC", messages_body),
+        _probe("Codex", responses_body),
+    )
+    return {"messages": messages_res, "responses": responses_res}
