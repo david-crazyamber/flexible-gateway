@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-CURRENT_CONFIG_VERSION = 10
+CURRENT_CONFIG_VERSION = 11
 
 # ── per-step migration rules ──────────────────────────────────────
 # Each rule takes the raw config dict at version N and returns it upgraded
@@ -142,6 +142,15 @@ def _migrate_9_to_10(data: dict) -> dict:
     return data
 
 
+def _migrate_10_to_11(data: dict) -> dict:
+    """Add optional top-level `client_keys` (per-profile client API keys).
+
+    Configs without client keys keep the old unauthenticated behavior, so this
+    step only records the version bump.
+    """
+    return data
+
+
 # version N → rule upgrading N to N+1
 MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     0: _migrate_0_to_1,
@@ -154,6 +163,7 @@ MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     7: _migrate_7_to_8,
     8: _migrate_8_to_9,
     9: _migrate_9_to_10,
+    10: _migrate_10_to_11,
 }
 
 

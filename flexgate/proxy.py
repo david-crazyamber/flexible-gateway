@@ -232,6 +232,7 @@ async def handle_request(
     scheduler: QuotaScheduler | None = None,
     request=None,
     record=None,
+    client_key_fp: str = "",
 ) -> JSONResponse | StreamingResponse:
     """``record`` is an optional ``fn(pattern, model, in_tokens, out_tokens)``
     called once when the route's request is served (used for usage stats)."""
@@ -274,12 +275,12 @@ async def handle_request(
     if use_scheduler:
         assert scheduler is not None
         await scheduler.ensure_quotas(client, provider)
-        plan = scheduler.plan_candidates(provider, body_json, route)
+        plan = scheduler.plan_candidates(provider, body_json, route, client_key_fp=client_key_fp)
         if not plan.candidate_indices:
             pairs = [(provider, k) for k in keys]
             if scheduler.should_recheck_exhausted(pairs):
                 await scheduler.ensure_quotas(client, provider, force_sync=True)
-                plan = scheduler.plan_candidates(provider, body_json, route)
+                plan = scheduler.plan_candidates(provider, body_json, route, client_key_fp=client_key_fp)
         if not plan.candidate_indices:
             msg = scheduler.exhaustion_message(f"Provider '{provider.name}'", [(provider, k) for k in keys])
             logger.warning("%s — failing fast with HTTP 429", msg)
@@ -397,6 +398,7 @@ async def handle_pool_request(
     scheduler: QuotaScheduler,
     request=None,
     record=None,
+    client_key_fp: str = "",
 ) -> JSONResponse | StreamingResponse:
     """Proxy a request across a multi-target virtual model pool (e.g. ``pro-model``).
 
@@ -416,6 +418,7 @@ async def handle_pool_request(
         sched_cfg,
         wire="anthropic",
         prefer_multimodal_models=MULTIMODAL_MODELS_CASEFOLDED if has_images else None,
+        client_key_fp=client_key_fp,
     )
     if not plan.candidates:
         all_pairs = [(p, k) for p, _, _ in targets for k in p.api_keys]
@@ -428,6 +431,7 @@ async def handle_pool_request(
                 sched_cfg,
                 wire="anthropic",
                 prefer_multimodal_models=MULTIMODAL_MODELS_CASEFOLDED if has_images else None,
+                client_key_fp=client_key_fp,
             )
     if not plan.candidates:
         all_pairs = [(p, k) for p, _, _ in targets for k in p.api_keys]

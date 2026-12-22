@@ -803,6 +803,191 @@ def cmd_config_path(args: argparse.Namespace) -> None:
     print(args.config)
 
 
+# ── client-key (per-profile client API keys) ──────────────────────
+
+def _client_key_profile_path(args: argparse.Namespace) -> tuple[str, str]:
+    from flexgate.profile import DEFAULT, effective_config_path, profile_path
+
+    base = args.config
+    profile = getattr(args, "profile", None)
+    if profile:
+        if profile.lower() == DEFAULT:
+            path, name = base, DEFAULT
+        else:
+            try:
+                path = profile_path(base, profile)
+            except ValueError as exc:
+                raise FileNotFoundError(str(exc)) from exc
+            name = profile
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Profile '{profile}' not found: {path}")
+        return path, name
+    path, name = effective_config_path(base)
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Config not found: {path}")
+    return path, name
+
+
+def _load_raw_config(path: str) -> dict:
+    from flexgate.migrate import read_raw_config
+
+    return read_raw_config(path)
+
+
+def _save_raw_config(path: str, raw: dict) -> None:
+    import yaml
+
+    raw["config_version"] = CURRENT_CONFIG_VERSION
+    tmp = f"{path}.tmp-{time.time_ns()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.safe_dump(raw, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
+    os.chmod(tmp, 0o600)
+    try:
+        load_config(tmp)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp, path)
+
+
+def _client_key_entries(raw: dict) -> list:
+    entries = raw.get("client_keys") or []
+    if not isinstance(entries, list):
+        raise ValueError("config 'client_keys' must be a list")
+    return entries
+
+
+def _client_key_view(entry, show: bool = False) -> dict:
+    if isinstance(entry, str):
+        data = {"key": entry}
+    elif isinstance(entry, dict):
+        data = dict(entry)
+    else:
+        data = {"key": str(entry)}
+    key = str(data.get("key") or "")
+    return {
+        "key": key if show else _mask_key(key),
+        "name": data.get("name") or "",
+        "models": list(data.get("models") or []),
+        "targets": list(data.get("targets") or []),
+    }
+
+
+def cmd_client_key_list(args: argparse.Namespace) -> None:
+    try:
+        path, profile = _client_key_profile_path(args)
+        raw = _load_raw_config(path)
+        entries = _client_key_entries(raw)
+    except Exception as exc:
+        if _wants_json(args):
+            _json_fail(str(exc))
+        err(str(exc), 1)
+        return
+    show = bool(getattr(args, "show", False))
+    views = [_client_key_view(e, show=show) for e in entries]
+    if _wants_json(args):
+        _emit_json({"ok": True, "profile": profile, "path": path, "client_keys": views})
+        return
+    print(_bold("Client keys") + _dim(f" · profile {profile} · {os.path.abspath(path)}"))
+    if not views:
+        print(_dim("  (none)"))
+        return
+    for v in views:
+        label = _cyan(v["name"] or "(unnamed)")
+        extra = []
+        if v["models"]:
+            extra.append("models=" + ",".join(v["models"]))
+        if v["targets"]:
+            extra.append("targets=" + ",".join(v["targets"]))
+        suffix = _dim("  " + " ".join(extra)) if extra else ""
+        print(f"  {label}  {v['key']}{suffix}")
+
+
+def cmd_client_key_add(args: argparse.Namespace) -> None:
+    import secrets
+
+    try:
+        path, profile = _client_key_profile_path(args)
+        raw = _load_raw_config(path)
+        entries = list(_client_key_entries(raw))
+        existing_keys = {
+            (e if isinstance(e, str) else e.get("key"))
+            for e in entries if isinstance(e, (str, dict))
+        }
+        existing_names = {
+            str(e.get("name") or "") for e in entries if isinstance(e, dict)
+        }
+        name = (getattr(args, "name", None) or "").strip()
+        if name and name in existing_names:
+            raise ValueError(f"client key name already in use: {name}")
+        key = (getattr(args, "key", None) or "").strip()
+        if not key:
+            key = "fg-" + secrets.token_urlsafe(24)
+            while key in existing_keys:
+                key = "fg-" + secrets.token_urlsafe(24)
+        elif key in existing_keys:
+            raise ValueError("client key already exists")
+        entry: dict = {"key": key}
+        if name:
+            entry["name"] = name
+        if getattr(args, "model", None):
+            entry["models"] = list(dict.fromkeys(args.model))
+        if getattr(args, "target", None):
+            entry["targets"] = list(dict.fromkeys(args.target))
+        entries.append(entry)
+        raw["client_keys"] = entries
+        _save_raw_config(path, raw)
+    except Exception as exc:
+        if _wants_json(args):
+            _json_fail(str(exc))
+        err(str(exc), 1)
+        return
+    view = _client_key_view(entry, show=True)
+    if _wants_json(args):
+        _emit_json({"ok": True, "profile": profile, "path": path, **view})
+        return
+    _ok(f"Added client key {_bold(view['name'] or '(unnamed)')} to profile {_cyan(profile)}")
+    print(f"  key: {_yellow(view['key'])}")
+    if view["models"]:
+        print(f"  {_dim('models:')} {', '.join(view['models'])}")
+    if view["targets"]:
+        print(f"  {_dim('targets:')} {', '.join(view['targets'])}")
+
+
+def cmd_client_key_remove(args: argparse.Namespace) -> None:
+    try:
+        path, profile = _client_key_profile_path(args)
+        raw = _load_raw_config(path)
+        entries = list(_client_key_entries(raw))
+        ident = args.identifier
+        kept = []
+        removed = None
+        for e in entries:
+            key = e if isinstance(e, str) else (e.get("key") if isinstance(e, dict) else None)
+            name = e.get("name") if isinstance(e, dict) else ""
+            if removed is None and (ident == key or (name and ident == name)):
+                removed = e
+            else:
+                kept.append(e)
+        if removed is None:
+            raise ValueError(f"client key not found: {ident}")
+        raw["client_keys"] = kept
+        _save_raw_config(path, raw)
+    except Exception as exc:
+        if _wants_json(args):
+            _json_fail(str(exc))
+        err(str(exc), 1)
+        return
+    view = _client_key_view(removed, show=False)
+    if _wants_json(args):
+        _emit_json({"ok": True, "profile": profile, "removed": view})
+        return
+    _ok(f"Removed client key {_bold(view['name'] or view['key'])} from profile {_cyan(profile)}")
+
+
 # ── config edit (interactive arrow-key TUI) ───────────────────────
 
 _CANCEL = object()  # sentinel: user backed out of a menu
@@ -1389,7 +1574,7 @@ def _edit_loop(stdscr, config: GatewayConfig, config_path: str):
 
     while True:
         header = [
-            f"Flexgate config  —  {os.path.abspath(config_path)}",
+            f"Flexgate config v{__version__}  —  {os.path.abspath(config_path)}",
             "↑/↓ move · Enter edit · s save · q quit",
             "",
         ]
@@ -1976,6 +2161,25 @@ def main() -> None:
     cf_set.add_argument("model", nargs="?", default=None, help="Model override (when target is a provider)")
     _add_json_flag(cf_set)
 
+    # flexgate client-key ...
+    ck = sub.add_parser("client-key", help="Manage per-profile client API keys")
+    ck_sub = ck.add_subparsers(dest="command")
+    ck_list = ck_sub.add_parser("list", help="List client API keys")
+    ck_list.add_argument("--profile", default=None, help="Profile name (default: active profile)")
+    ck_list.add_argument("--show", action="store_true", help="Show full key values instead of masking")
+    _add_json_flag(ck_list)
+    ck_add = ck_sub.add_parser("add", help="Create a client API key")
+    ck_add.add_argument("--name", default=None, help="Human-readable label for the key")
+    ck_add.add_argument("--model", action="append", default=None, help="Allowed model regex (repeatable)")
+    ck_add.add_argument("--target", action="append", default=None, help="Allowed target 'provider' or 'provider/model' (repeatable)")
+    ck_add.add_argument("--key", default=None, help="Use an explicit key value instead of generating one")
+    ck_add.add_argument("--profile", default=None, help="Profile name (default: active profile)")
+    _add_json_flag(ck_add)
+    ck_rm = ck_sub.add_parser("remove", help="Revoke a client API key by name or key")
+    ck_rm.add_argument("identifier", help="Client key name or key value")
+    ck_rm.add_argument("--profile", default=None, help="Profile name (default: active profile)")
+    _add_json_flag(ck_rm)
+
     args = parser.parse_args()
 
     # Resolve config path and ensure home directory
@@ -2022,6 +2226,18 @@ def main() -> None:
         if not handler:
             # `flexgate config` with no subcommand → interactive editor
             handler = cmd_config_edit
+        handler(args)
+
+    elif args.group == "client-key":
+        handlers = {
+            "list": cmd_client_key_list,
+            "add": cmd_client_key_add,
+            "remove": cmd_client_key_remove,
+        }
+        handler = handlers.get(args.command)
+        if not handler:
+            ck.print_help()
+            sys.exit(1)
         handler(args)
 
     elif args.group == "service":
