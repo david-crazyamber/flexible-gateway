@@ -170,6 +170,16 @@ flexgate service start          # 或前台调试：flexgate run
 
 该界面默认面向本机使用（网关监听 `127.0.0.1`、无鉴权），不要将 `/config` 直接暴露到公网。详细说明见 [配置管理界面文档](docs/config-ui.md)。
 
+## Profile（多配置切换与分发）
+
+一个 profile 就是完整的一套 providers + 路由（含 API key）。你自己的主配置是内置的 `default`（即 `config.yaml` 本身），还可以新建命名 profile，或在多人之间互相导入导出——流量不够用时切到朋友的 profile 继续用，同一个网关进程即刻生效。
+
+- 存储：`config.yaml` 同级的 `profiles/` 目录，每个命名 profile 一个完整 config YAML（0600）；`profiles/active` 标记文件指明当前激活的是哪个。切换只写这个标记，**从不改写 `config.yaml`**；激活的 profile 重启后仍然保持
+- 切换：配置页右上角 Profile 下拉，热切（约 2 秒内生效），无需重启
+- 导出/导入：导出时设一个密码，生成单个 `.flexgate-profile` 文件（scrypt + AES-GCM 加密，文件内不含密码）；对方在配置页导入时输同一密码即可。也接受明文 YAML 导入
+- 统计按 profile 隔离：每行的统计归属当前 profile，切换后只看到本 profile 的数据（`config.stats.db` 全 profile 共用一张表）
+- 注意：`flexgate status` / `usage` 始终读取主 `config.yaml`，不看激活的 profile
+
 ## 命令参考
 
 ### 服务管理（默认持久化模式）

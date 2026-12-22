@@ -25,12 +25,13 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
   ts INTEGER NOT NULL,
   day TEXT NOT NULL,
+  profile TEXT NOT NULL DEFAULT 'default',
   pattern TEXT NOT NULL,
   model TEXT NOT NULL,
   input_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_events_pattern_ts ON events(pattern, ts);
+CREATE INDEX IF NOT EXISTS idx_events_profile_pattern_ts ON events(profile, pattern, ts);
 """
 
 
@@ -85,7 +86,15 @@ class StatsStore:
     def _open(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, check_same_thread=False)
         conn.execute("PRAGMA journal_mode=WAL")
+        # shortcut: pre-profile DBs lack the profile column (so the schema
+        # index below would fail) — add it first; existing rows are 'default'.
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
+        if cols and "profile" not in cols:
+            conn.execute(
+                "ALTER TABLE events ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'"
+            )
         conn.executescript(_SCHEMA)
+        conn.execute("DROP INDEX IF EXISTS idx_events_pattern_ts")
         conn.commit()
         for suffix in ("", "-wal", "-shm"):
             p = self.path + suffix
@@ -93,28 +102,46 @@ class StatsStore:
                 os.chmod(p, 0o600)
         return conn
 
-    def record(self, pattern: str, model: str, input_tokens: int = 0, output_tokens: int = 0) -> None:
+    def record(
+        self,
+        pattern: str,
+        model: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        profile: str = "default",
+    ) -> None:
         # Stats must never break request serving.
         try:
             day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
             self._conn.execute(
-                "INSERT INTO events (ts, day, pattern, model, input_tokens, output_tokens) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (int(time.time()), day, pattern, model, int(input_tokens or 0), int(output_tokens or 0)),
+                "INSERT INTO events "
+                "(ts, day, profile, pattern, model, input_tokens, output_tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    int(time.time()), day, profile, pattern, model,
+                    int(input_tokens or 0), int(output_tokens or 0),
+                ),
             )
             self._conn.commit()
         except sqlite3.Error:
             logger.warning("stats record failed", exc_info=True)
 
-    def clear(self) -> None:
-        self._conn.execute("DELETE FROM events")
+    def clear(self, profile: str = "default") -> None:
+        self._conn.execute("DELETE FROM events WHERE profile = ?", (profile,))
         self._conn.commit()
 
-    def _period(self, pattern: str, where: str, params: list, days: list[str] | None = None) -> dict:
+    def _period(
+        self,
+        profile: str,
+        pattern: str,
+        where: str,
+        params: list,
+        days: list[str] | None = None,
+    ) -> dict:
         rows = self._conn.execute(
             "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
-            f"FROM events WHERE {where} GROUP BY model ORDER BY COUNT(*) DESC",
-            params,
+            f"FROM events WHERE profile = ? AND {where} GROUP BY model ORDER BY COUNT(*) DESC",
+            [profile] + params,
         ).fetchall()
         models = [
             {"model": m, "requests": n, "input_tokens": i, "output_tokens": o}
@@ -131,8 +158,9 @@ class StatsStore:
                 (d, m): (n, i, o)
                 for (d, m, n, i, o) in self._conn.execute(
                     "SELECT day, model, COUNT(*), COALESCE(SUM(input_tokens),0), "
-                    f"COALESCE(SUM(output_tokens),0) FROM events WHERE {where} GROUP BY day, model",
-                    params,
+                    f"COALESCE(SUM(output_tokens),0) FROM events "
+                    f"WHERE profile = ? AND {where} GROUP BY day, model",
+                    [profile] + params,
                 ).fetchall()
             }
             out["days"] = [
@@ -147,15 +175,17 @@ class StatsStore:
             ]
         return out
 
-    def snapshot(self, extra_patterns: list[str] | None = None) -> dict:
+    def snapshot(self, profile: str = "default", extra_patterns: list[str] | None = None) -> dict:
         today, monday, month_start, month = _today_labels()
         week_days = _date_range(monday, today)
         month_days = _date_range(month_start, today)
         observed = [
             p for (p,) in self._conn.execute(
-                "SELECT p.pattern FROM (SELECT DISTINCT pattern FROM events) p "
-                "JOIN (SELECT pattern, MIN(ts) AS first_ts FROM events GROUP BY pattern) m "
-                "ON m.pattern = p.pattern ORDER BY m.first_ts",
+                "SELECT p.pattern FROM (SELECT DISTINCT pattern FROM events "
+                "WHERE profile = ?) p "
+                "JOIN (SELECT pattern, MIN(ts) AS first_ts FROM events WHERE profile = ? "
+                "GROUP BY pattern) m ON m.pattern = p.pattern ORDER BY m.first_ts",
+                [profile, profile],
             ).fetchall()
         ]
         patterns = list(extra_patterns or [])
@@ -163,14 +193,14 @@ class StatsStore:
         out: dict[str, dict] = {}
         for pattern in patterns:
             out[pattern] = {
-                "today": self._period(pattern, "pattern = ? AND day = ?", [pattern, today], [today]),
+                "today": self._period(profile, pattern, "pattern = ? AND day = ?", [pattern, today], [today]),
                 "week": self._period(
-                    pattern, "pattern = ? AND day >= ? AND day <= ?", [pattern, monday, today], week_days
+                    profile, pattern, "pattern = ? AND day >= ? AND day <= ?", [pattern, monday, today], week_days
                 ),
                 "month": self._period(
-                    pattern, "pattern = ? AND day LIKE ?", [pattern, f"{month}-%"], month_days
+                    profile, pattern, "pattern = ? AND day LIKE ?", [pattern, f"{month}-%"], month_days
                 ),
-                "all": self._period(pattern, "pattern = ?", [pattern]),
+                "all": self._period(profile, pattern, "pattern = ?", [pattern]),
             }
         return out
 

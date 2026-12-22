@@ -6,7 +6,8 @@ import os
 
 import uvicorn
 
-from flexgate.config import load_config
+from flexgate.config import get_default_config_path, load_config
+from flexgate.profile import effective_config_path
 from flexgate.server import create_app
 
 
@@ -35,16 +36,23 @@ def run_server(config_path: str, port: int | None) -> None:
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    gateway_config = load_config(config_path)
+    base = config_path or get_default_config_path()
+    effective, profile_name = effective_config_path(base)
+    gateway_config = load_config(effective)
     port = port or gateway_config.server.port
-    app = create_app(gateway_config, config_path=config_path)
+    app = create_app(
+        gateway_config,
+        config_path=effective,
+        base_config_path=base,
+        profile=profile_name,
+    )
     server_config = uvicorn.Config(
         app,
         host=gateway_config.server.host,
         port=port,
         log_level="info",
     )
-    _FlexgateServer(server_config, config_path).run()
+    _FlexgateServer(server_config, base).run()
 
 
 if __name__ == "__main__":
