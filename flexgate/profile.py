@@ -40,13 +40,7 @@ def validate_name(name: str) -> str:
 
 
 def profiles_dir(base_path: str) -> str:
-    directory = os.path.join(os.path.dirname(os.path.abspath(base_path)), "profiles")
-    os.makedirs(directory, exist_ok=True)
-    return directory
-
-
-def _active_file(base_path: str) -> str:
-    return os.path.join(profiles_dir(base_path), "active")
+    return os.path.join(os.path.dirname(os.path.abspath(base_path)), "profiles")
 
 
 def profile_path(base_path: str, name: str) -> str:
@@ -54,39 +48,46 @@ def profile_path(base_path: str, name: str) -> str:
 
 
 def active_profile(base_path: str) -> str | None:
-    try:
-        with open(_active_file(base_path), encoding="utf-8") as f:
-            name = f.read().strip()
-    except FileNotFoundError:
-        return None
-    if name and name != DEFAULT and os.path.exists(profile_path(base_path, name)):
+    from flexgate import db
+
+    name = db.get_meta(base_path, "active_profile")
+    marker = os.path.join(profiles_dir(base_path), "active")
+    migrated = False
+    if not name:
+        try:
+            with open(marker, encoding="utf-8") as f:
+                name = f.read().strip()
+                migrated = bool(name)
+        except FileNotFoundError:
+            name = None
+    if name and name != DEFAULT and db.load_raw(base_path, name) is not None:
+        if migrated:
+            db.set_meta(base_path, "active_profile", name)
+        try:
+            os.remove(marker)
+        except OSError:
+            pass
         return name
     return None
 
 
 def set_active(base_path: str, name: str | None) -> None:
-    """Persist the active profile: None/'default' → main config, else a named file."""
-    active_file = _active_file(base_path)
+    """Persist the active profile: None/'default' → main config, else named."""
+    from flexgate import db
+
     if name and name != DEFAULT:
         validate_name(name)
-        tmp = f"{active_file}.tmp-{time.time_ns()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(name + "\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, active_file)
+        db.set_meta(base_path, "active_profile", name)
     else:
-        try:
-            os.remove(active_file)
-        except FileNotFoundError:
-            pass
+        db.set_meta(base_path, "active_profile", None)
+    try:
+        os.remove(os.path.join(profiles_dir(base_path), "active"))
+    except FileNotFoundError:
+        pass
 
 
 def effective_config_path(base_path: str) -> tuple[str, str]:
-    """(path to load, profile name) for the current active marker.
-
-    A marker pointing at a missing file falls back to the main config so a
-    deleted profile never breaks startup.
-    """
+    """(path to load, profile name) for the current active profile."""
     name = active_profile(base_path)
     if name:
         return profile_path(base_path, name), name
@@ -94,39 +95,27 @@ def effective_config_path(base_path: str) -> tuple[str, str]:
 
 
 def save_profile(base_path: str, name: str, raw: dict) -> str:
-    """Write a profile file (full config dict) atomically with 0600."""
-    import yaml
+    """Store a profile (full config dict) in the encrypted system database."""
+    from flexgate import db
 
     validate_name(name)
     raw["config_version"] = _current_config_version()
-    path = profile_path(base_path, name)
-    tmp = f"{path}.tmp-{time.time_ns()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        yaml.safe_dump(raw, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
-    return path
+    return db.save_raw(base_path, raw, name)
 
 
 def read_profile(base_path: str, name: str) -> dict:
-    import yaml
+    from flexgate import db
 
-    with open(profile_path(base_path, name), encoding="utf-8") as f:
-        raw = yaml.safe_load(f)
-    if not isinstance(raw, dict):
-        raise ValueError(f"profile '{name}' is not a YAML mapping")
+    raw = db.load_raw(base_path, name)
+    if raw is None:
+        raise FileNotFoundError(f"profile '{name}' not found")
     return raw
 
 
 def list_profiles(base_path: str) -> list[str]:
-    try:
-        names = [
-            f[:-5] for f in os.listdir(profiles_dir(base_path))
-            if f.endswith(".yaml") and _NAME_RE.match(f[:-5])
-        ]
-    except FileNotFoundError:
-        return []
-    return sorted(names)
+    from flexgate import db
+
+    return db.profile_names(base_path)
 
 
 def _current_config_version() -> int:

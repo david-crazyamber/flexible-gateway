@@ -26,6 +26,8 @@ from flexgate.config import (
     CURRENT_CONFIG_VERSION,
     DEFAULT_CONFIG_TEMPLATE,
     TIER_PATTERNS,
+    config_exists,
+    parse_config_raw,
     _serialize_scheduling,
     get_default_config_path,
     ensure_home_dir,
@@ -196,7 +198,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_status(args: argparse.Namespace) -> None:
     config_path = args.config
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         message = f"Config not found: {config_path} — run 'flexgate config init' to create one."
         if _wants_json(args):
             _json_fail(message)
@@ -271,7 +273,7 @@ def _status_json_payload(config: GatewayConfig, config_path: str, args: argparse
 
 def cmd_usage(args: argparse.Namespace) -> None:
     config_path = args.config
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         message = f"Config not found: {config_path} — run 'flexgate config init' to create one."
         if _wants_json(args):
             _json_fail(message)
@@ -555,17 +557,20 @@ def _signal_reload(config_path: str) -> str | None:
 
 
 def cmd_config_init(args: argparse.Namespace) -> None:
+    import yaml
+    from flexgate import db
+
     config_path = args.config
-    created = not os.path.exists(config_path)
+    created = not config_exists(config_path)
     if not created:
         if _wants_json(args):
             _emit_json({"ok": True, "path": config_path, "created": False})
         else:
             print(_yellow(f"Config already exists: {config_path}"))
         return
-    with open(config_path, "w") as f:
-        f.write(f"config_version: {CURRENT_CONFIG_VERSION}\n\n")
-        f.write(DEFAULT_CONFIG_TEMPLATE)
+    raw = yaml.safe_load(DEFAULT_CONFIG_TEMPLATE) or {}
+    raw["config_version"] = CURRENT_CONFIG_VERSION
+    db.save_raw(config_path, raw)
     if _wants_json(args):
         _emit_json({"ok": True, "path": config_path, "created": True})
         return
@@ -604,7 +609,7 @@ def cmd_config_show(args: argparse.Namespace) -> None:
     from datetime import datetime
 
     config_path = args.config
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         message = f"Config not found: {config_path} — run 'flexgate config init' to create one."
         if _wants_json(args):
             _json_fail(message)
@@ -686,7 +691,7 @@ def cmd_config_set(args: argparse.Namespace) -> None:
 
     config_path = args.config
 
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         fail(f"Config not found: {config_path} — run 'flexgate config init' first.")
 
     config = load_config(config_path)
@@ -806,6 +811,7 @@ def cmd_config_path(args: argparse.Namespace) -> None:
 # ── client-key (per-profile client API keys) ──────────────────────
 
 def _client_key_profile_path(args: argparse.Namespace) -> tuple[str, str]:
+    from flexgate import db
     from flexgate.profile import DEFAULT, effective_config_path, profile_path
 
     base = args.config
@@ -819,11 +825,11 @@ def _client_key_profile_path(args: argparse.Namespace) -> tuple[str, str]:
             except ValueError as exc:
                 raise FileNotFoundError(str(exc)) from exc
             name = profile
-        if not os.path.exists(path):
+        if not db.exists(path, name):
             raise FileNotFoundError(f"Profile '{profile}' not found: {path}")
         return path, name
     path, name = effective_config_path(base)
-    if not os.path.exists(path):
+    if not db.exists(path, name):
         raise FileNotFoundError(f"Config not found: {path}")
     return path, name
 
@@ -835,22 +841,11 @@ def _load_raw_config(path: str) -> dict:
 
 
 def _save_raw_config(path: str, raw: dict) -> None:
-    import yaml
+    from flexgate import db
 
     raw["config_version"] = CURRENT_CONFIG_VERSION
-    tmp = f"{path}.tmp-{time.time_ns()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        yaml.safe_dump(raw, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    os.chmod(tmp, 0o600)
-    try:
-        load_config(tmp)
-    except Exception:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
-    os.replace(tmp, path)
+    parse_config_raw(raw, path)
+    db.save_raw(path, raw)
 
 
 def _client_key_entries(raw: dict) -> list:
@@ -1668,7 +1663,7 @@ def _edit_loop(stdscr, config: GatewayConfig, config_path: str):
 
 def cmd_config_edit(args: argparse.Namespace) -> None:
     config_path = args.config
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         print(f"Config not found: {config_path}")
         print("Run 'flexgate config init' first.")
         sys.exit(1)
@@ -1921,7 +1916,7 @@ def cmd_default(args: argparse.Namespace) -> None:
 
     # Not installed: show how to set up and install the service.
     print(_yellow("The flexgate service is not installed yet.\n"))
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         print("1. Create a config and add your API keys:")
         print(_dim("     flexgate config init       # writes a template to ~/.flexgate/config.yaml"))
         print(_dim("     flexgate config edit       # or pick providers/models interactively"))

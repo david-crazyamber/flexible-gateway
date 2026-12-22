@@ -12,6 +12,7 @@ import httpx
 import yaml
 
 from flexgate import cli
+from flexgate import db
 from flexgate.config import (
     ApiKey,
     ClientKey,
@@ -99,9 +100,11 @@ class ClientKeyConfigTests(unittest.TestCase):
 
         out = os.path.join(self.dir.name, "config.yaml")
         save_config(cfg, out)
-        raw = yaml.safe_load(open(out))
+        raw = db.load_raw(out)
         self.assertEqual(raw["config_version"], 11)
         self.assertEqual(raw["client_keys"][0]["name"], "alice")
+        with open(db.db_path(out), "rb") as f:
+            self.assertNotIn(b"fg-alice", f.read())
         reloaded = load_config(out)
         self.assertEqual([ck.key for ck in reloaded.client_keys], ["fg-alice", "fg-open"])
 
@@ -380,7 +383,7 @@ class ClientKeyCliTests(unittest.TestCase):
         ])
         self.assertTrue(json.loads(out)["ok"])
         self.assertEqual(read_profile(path, "work")["client_keys"][0]["name"], "team")
-        self.assertNotIn("client_keys", yaml.safe_load(open(path)))
+        self.assertNotIn("client_keys", db.load_raw(path))
         self.assertIn("work", list_profiles(path))
 
 

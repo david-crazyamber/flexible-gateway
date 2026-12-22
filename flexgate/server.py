@@ -41,6 +41,7 @@ from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_pool_request, handle_request
 from flexgate.stats import load_stats
 from flexgate.profile import effective_config_path
+from flexgate import db
 from flexgate.responses import (
     TranslationError,
     responses_request_to_anthropic,
@@ -324,9 +325,8 @@ async def _watch_config(app, base_config_path: str | None) -> None:
             if not base_config_path:
                 continue
             effective, _name = effective_config_path(base_config_path)
-            try:
-                mtime = os.path.getmtime(effective)
-            except OSError:
+            mtime = db.db_mtime(effective)
+            if mtime is None:
                 continue
             if last == (effective, mtime):
                 continue

@@ -1,0 +1,441 @@
+"""Central system database for Flexgate.
+
+``flexgate.db`` lives next to the base config file and replaces the old
+stats-only database and the loose YAML/JSON state files.  Config documents
+(including provider/client API keys) are stored as AES-256-GCM encrypted
+blobs; the master key lives in ``flexgate.key`` (0600, same directory) or in
+``FLEXGATE_MASTER_KEY``.  The database and key file are runtime state and
+must never be committed.
+"""
+
+from __future__ import annotations
+
+import base64
+import glob
+import json
+import os
+import sqlite3
+import time
+
+DB_NAME = "flexgate.db"
+KEY_NAME = "flexgate.key"
+_ENVELOPE_PREFIX = "ENC1:"
+_AAD = b"flexgate.db.v1"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS profiles (
+  name TEXT PRIMARY KEY,
+  blob TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prefs (
+  profile TEXT NOT NULL DEFAULT 'default',
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (profile, key)
+);
+CREATE TABLE IF NOT EXISTS drafts (
+  profile TEXT NOT NULL DEFAULT 'default',
+  scope TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (profile, scope)
+);
+CREATE TABLE IF NOT EXISTS kv (
+  namespace TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value TEXT NOT NULL,
+  PRIMARY KEY (namespace, key)
+);
+CREATE TABLE IF NOT EXISTS events (
+  ts INTEGER NOT NULL,
+  day TEXT NOT NULL,
+  profile TEXT NOT NULL DEFAULT 'default',
+  client_key TEXT NOT NULL DEFAULT '',
+  pattern TEXT NOT NULL,
+  model TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_events_profile_pattern_ts ON events(profile, pattern, ts);
+"""
+
+
+def split_config_path(config_path: str) -> tuple[str, str]:
+    """Return (base_config_path, profile_name) for a config/profile path."""
+    path = os.path.abspath(config_path)
+    parent = os.path.dirname(path)
+    if os.path.basename(parent) == "profiles" and path.endswith(".yaml"):
+        base = os.path.join(os.path.dirname(parent), "config.yaml")
+        return base, os.path.splitext(os.path.basename(path))[0]
+    return path, "default"
+
+
+def db_path(config_path: str) -> str:
+    base, _profile = split_config_path(config_path)
+    return os.path.join(os.path.dirname(base), DB_NAME)
+
+
+def key_path(config_path: str) -> str:
+    return os.path.join(os.path.dirname(db_path(config_path)), KEY_NAME)
+
+
+def _parse_master_key(value: str) -> bytes:
+    value = value.strip()
+    try:
+        raw = bytes.fromhex(value)
+        if len(raw) == 32:
+            return raw
+    except ValueError:
+        pass
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        if len(raw) == 32:
+            return raw
+    except Exception:
+        pass
+    raise ValueError("FLEXGATE_MASTER_KEY must be 32 bytes (hex or base64)")
+
+
+def master_key(config_path: str) -> bytes:
+    env = os.environ.get("FLEXGATE_MASTER_KEY")
+    if env:
+        return _parse_master_key(env)
+    path = key_path(config_path)
+    try:
+        with open(path, encoding="utf-8") as f:
+            return _parse_master_key(f.read())
+    except FileNotFoundError:
+        pass
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    raw = os.urandom(32)
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii")
+    tmp = f"{path}.tmp-{time.time_ns()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(encoded + "\n")
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        pass
+    except OSError:
+        try:
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    with open(path, encoding="utf-8") as f:
+        return _parse_master_key(f.read())
+
+
+def encrypt_blob(data: bytes, key: bytes) -> str:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    nonce = os.urandom(12)
+    ct = AESGCM(key).encrypt(nonce, data, _AAD)
+    return _ENVELOPE_PREFIX + base64.b64encode(nonce + ct).decode("ascii")
+
+
+def decrypt_blob(token: str, key: bytes) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not token.startswith(_ENVELOPE_PREFIX):
+        raise ValueError("unsupported encrypted value format")
+    try:
+        raw = base64.b64decode(token[len(_ENVELOPE_PREFIX):], validate=True)
+        nonce, ct = raw[:12], raw[12:]
+        return AESGCM(key).decrypt(nonce, ct, _AAD)
+    except Exception as exc:
+        raise ValueError("cannot decrypt database value (wrong master key?)") from exc
+
+
+def connect(config_path: str) -> sqlite3.Connection:
+    path = db_path(config_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=30000")
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
+    if cols and "profile" not in cols:
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'"
+        )
+    if cols and "client_key" not in cols:
+        conn.execute(
+            "ALTER TABLE events ADD COLUMN client_key TEXT NOT NULL DEFAULT ''"
+        )
+    conn.executescript(_SCHEMA)
+    conn.execute("DROP INDEX IF EXISTS idx_events_pattern_ts")
+    conn.commit()
+    for suffix in ("", "-wal", "-shm"):
+        p = path + suffix
+        if os.path.exists(p):
+            try:
+                os.chmod(p, 0o600)
+            except OSError:
+                pass
+    return conn
+
+
+def load_raw(config_path: str, profile: str | None = None, *, create: bool = False) -> dict | None:
+    base, inferred = split_config_path(config_path)
+    name = profile or inferred
+    conn = connect(base)
+    try:
+        row = conn.execute(
+            "SELECT blob FROM profiles WHERE name = ?", (name,)
+        ).fetchone()
+        if row is not None:
+            payload = decrypt_blob(row[0], master_key(base))
+            raw = json.loads(payload.decode("utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError(f"profile '{name}' is not a configuration mapping")
+            return raw
+    finally:
+        conn.close()
+    legacy = _legacy_path(base, name)
+    if legacy and os.path.exists(legacy):
+        import yaml
+
+        with open(legacy, encoding="utf-8") as f:
+            raw = yaml.safe_load(f)
+        if not isinstance(raw, dict):
+            raise ValueError(f"Config file {legacy} must be a YAML mapping")
+        save_raw(base, raw, name)
+        try:
+            os.remove(legacy)
+        except OSError:
+            pass
+        if name == "default":
+            directory = os.path.dirname(base)
+            for pattern in ("config.yaml.backup-*", "config.yaml.bak-*"):
+                for backup in glob.glob(os.path.join(directory, pattern)):
+                    try:
+                        os.remove(backup)
+                    except OSError:
+                        pass
+        return raw
+    if create:
+        return {}
+    return None
+
+
+def exists(config_path: str, profile: str | None = None) -> bool:
+    try:
+        return load_raw(config_path, profile) is not None
+    except Exception:
+        return False
+
+
+def _legacy_path(base: str, name: str) -> str | None:
+    if name == "default":
+        return base
+    return os.path.join(os.path.dirname(base), "profiles", f"{name}.yaml")
+
+
+def save_raw(base: str, raw: dict, profile: str | None = None) -> str:
+    base, inferred = split_config_path(base)
+    name = profile or inferred
+    key = master_key(base)
+    payload = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    blob = encrypt_blob(payload, key)
+    conn = connect(base)
+    try:
+        conn.execute(
+            "INSERT INTO profiles(name, blob, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET blob=excluded.blob, updated_at=excluded.updated_at",
+            (name, blob, time.time_ns()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return profile_virtual_path(base, name)
+
+
+def delete_profile(base: str, name: str) -> None:
+    conn = connect(base)
+    try:
+        conn.execute("DELETE FROM profiles WHERE name = ?", (name,))
+        conn.execute("DELETE FROM prefs WHERE profile = ?", (name,))
+        conn.execute("DELETE FROM drafts WHERE profile = ?", (name,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def profile_names(base: str) -> list[str]:
+    _import_legacy_profiles(base)
+    conn = connect(base)
+    try:
+        return sorted(
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM profiles WHERE name != 'default'"
+            ).fetchall()
+        )
+    finally:
+        conn.close()
+
+
+def profile_virtual_path(base: str, name: str) -> str:
+    base_abs = os.path.abspath(base)
+    if name == "default":
+        return base_abs
+    return os.path.join(os.path.dirname(base_abs), "profiles", f"{name}.yaml")
+
+
+def _import_legacy_profiles(base: str) -> None:
+    if exists(base, "default") is False and os.path.exists(base):
+        load_raw(base)
+    pdir = os.path.join(os.path.dirname(os.path.abspath(base)), "profiles")
+    if os.path.isdir(pdir):
+        for filename in sorted(os.listdir(pdir)):
+            if not filename.endswith(".yaml"):
+                continue
+            name = filename[:-5]
+            if not name or name == "default":
+                continue
+            if not exists(base, name):
+                load_raw(base, name)
+
+
+def get_meta(config_path: str, key: str) -> str | None:
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+    finally:
+        conn.close()
+
+
+def set_meta(config_path: str, key: str, value: str | None) -> None:
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        if value is None:
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+        else:
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (key, value),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_pref(config_path: str, profile: str, key: str, default=None):
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        row = conn.execute(
+            "SELECT value FROM prefs WHERE profile = ? AND key = ?", (profile, key)
+        ).fetchone()
+        return json.loads(row[0]) if row else default
+    finally:
+        conn.close()
+
+
+def set_pref(config_path: str, profile: str, key: str, value) -> None:
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        conn.execute(
+            "INSERT INTO prefs(profile, key, value) VALUES (?, ?, ?) "
+            "ON CONFLICT(profile, key) DO UPDATE SET value=excluded.value",
+            (profile, key, json.dumps(value, ensure_ascii=False)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_draft(config_path: str, profile: str, scope: str):
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        row = conn.execute(
+            "SELECT value FROM drafts WHERE profile = ? AND scope = ?", (profile, scope)
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+    finally:
+        conn.close()
+
+
+def set_draft(config_path: str, profile: str, scope: str, value) -> None:
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        conn.execute(
+            "INSERT INTO drafts(profile, scope, value) VALUES (?, ?, ?) "
+            "ON CONFLICT(profile, scope) DO UPDATE SET value=excluded.value",
+            (profile, scope, json.dumps(value, ensure_ascii=False)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def delete_draft(config_path: str, profile: str, scope: str) -> None:
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        if scope == "all":
+            conn.execute("DELETE FROM drafts WHERE profile = ?", (profile,))
+        else:
+            conn.execute(
+                "DELETE FROM drafts WHERE profile = ? AND scope = ?", (profile, scope)
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_kv(config_path: str, namespace: str, key: str, default=None):
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        row = conn.execute(
+            "SELECT value FROM kv WHERE namespace = ? AND key = ?", (namespace, key)
+        ).fetchone()
+        return json.loads(row[0]) if row else default
+    finally:
+        conn.close()
+
+
+def set_kv(config_path: str, namespace: str, key: str, value) -> None:
+    base, _ = split_config_path(config_path)
+    conn = connect(base)
+    try:
+        if value is None:
+            conn.execute(
+                "DELETE FROM kv WHERE namespace = ? AND key = ?", (namespace, key)
+            )
+        else:
+            conn.execute(
+                "INSERT INTO kv(namespace, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT(namespace, key) DO UPDATE SET value=excluded.value",
+                (namespace, key, json.dumps(value, ensure_ascii=False)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def db_mtime(config_path: str) -> float | None:
+    path = db_path(config_path)
+    values = []
+    for candidate in (path, path + "-wal"):
+        try:
+            values.append(os.path.getmtime(candidate))
+        except OSError:
+            pass
+    return max(values) if values else None

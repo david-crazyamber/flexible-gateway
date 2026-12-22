@@ -1,11 +1,10 @@
 """Config management page served by the gateway at ``GET /config``.
 
-Edits never touch ``config.yaml`` directly: providers and routes are kept as
-a draft in two files next to it (``config.draft.providers.json`` and
-``config.draft.routes.yml``) which the page autosaves. Only the "应用"
-button merges the draft into the live config: validate with the normal
-loader, keep a timestamped backup, atomically replace the file. The gateway's
-2-second mtime watcher then applies the change.
+Edits never touch the live profile directly: providers and routes are kept as
+a draft in the system database (``flexgate.db``) which the page autosaves.
+Only the "应用" button merges the draft into the live encrypted profile:
+validate with the normal loader, keep a timestamped database backup, and
+save the profile. The gateway's 2-second watcher then applies the change.
 
 Trust boundary: this is localhost-only (the gateway binds 127.0.0.1 by
 default) and unauthenticated, like the rest of the gateway. POST endpoints
@@ -31,9 +30,10 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
 from flexgate import __version__
-from flexgate.config import ApiKey, ProviderConfig, load_config
+from flexgate.config import ApiKey, ProviderConfig, load_config, parse_config_raw
 from flexgate.healthcheck import _check_one, check_client_styles_async
 from flexgate.migrate import CURRENT_CONFIG_VERSION, read_raw_config
+from flexgate import db
 from flexgate.profile import (
     decrypt_profile,
     encrypt_profile,
@@ -71,56 +71,55 @@ async def config_page(request: Request) -> HTMLResponse:
     return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
-def _draft_paths(config_path: str) -> tuple[str, str]:
-    directory = os.path.dirname(os.path.abspath(config_path))
-    return (
-        os.path.join(directory, "config.draft.providers.json"),
-        os.path.join(directory, "config.draft.routes.yml"),
-    )
+def _profile_of(config_path: str) -> str:
+    return db.split_config_path(config_path)[1]
+
+
+def _legacy_dir(config_path: str) -> str:
+    return os.path.dirname(os.path.abspath(config_path))
 
 
 def _read_draft(config_path: str) -> tuple[dict | None, list | None]:
-    providers_path, routes_path = _draft_paths(config_path)
-    providers = routes = None
-    if os.path.exists(providers_path):
-        with open(providers_path, encoding="utf-8") as f:
-            providers = json.load(f)
-    if os.path.exists(routes_path):
-        with open(routes_path, encoding="utf-8") as f:
-            routes = yaml.safe_load(f)
+    profile = _profile_of(config_path)
+    providers = db.get_draft(config_path, profile, "providers")
+    routes = db.get_draft(config_path, profile, "routes")
+    legacy_dir = _legacy_dir(config_path)
+    if providers is None:
+        legacy = os.path.join(legacy_dir, "config.draft.providers.json")
+        if os.path.exists(legacy):
+            with open(legacy, encoding="utf-8") as f:
+                providers = json.load(f)
+            db.set_draft(config_path, profile, "providers", providers)
+            _unlink(legacy)
+    if routes is None:
+        legacy = os.path.join(legacy_dir, "config.draft.routes.yml")
+        if os.path.exists(legacy):
+            with open(legacy, encoding="utf-8") as f:
+                routes = yaml.safe_load(f)
+            db.set_draft(config_path, profile, "routes", routes)
+            _unlink(legacy)
     return providers, routes
 
 
 def _remove_draft(config_path: str, scope: str = "all") -> None:
-    providers_path, routes_path = _draft_paths(config_path)
-    if scope in ("all", "providers"):
-        _unlink(providers_path)
-    if scope in ("all", "routes"):
-        _unlink(routes_path)
-
-
-def _ui_path(config_path: str) -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(config_path)), "config.ui.json")
+    db.delete_draft(config_path, _profile_of(config_path), scope)
 
 
 def _read_ui(config_path: str) -> dict:
-    path = _ui_path(config_path)
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _atomic_text(path: str, text: str) -> None:
-    tmp = f"{path}.tmp-{time.time_ns()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, 0o600)  # the providers draft holds API keys
-    os.replace(tmp, path)
+    profile = _profile_of(config_path)
+    data = db.get_pref(config_path, profile, "ui", None)
+    if data is None:
+        legacy = os.path.join(_legacy_dir(config_path), "config.ui.json")
+        try:
+            with open(legacy, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+            db.set_pref(config_path, profile, "ui", data)
+            _unlink(legacy)
+        except Exception:
+            data = {}
+    return data if isinstance(data, dict) else {}
 
 
 async def config_load(request: Request) -> JSONResponse:
@@ -249,12 +248,22 @@ async def provider_models(request: Request):
     })
 
 
-def _backup(path: str) -> str | None:
-    if not os.path.exists(path):
+def _backup(config_path: str) -> str | None:
+    import sqlite3
+
+    source = db.db_path(config_path)
+    if not os.path.exists(source):
         return None
-    backup = f"{path}.backup-{time.strftime('%Y%m%d-%H%M%S')}"
-    shutil.copy2(path, backup)
-    for old in sorted(glob.glob(f"{path}.backup-*"))[:-BACKUP_KEEP]:
+    backup = f"{source}.backup-{time.strftime('%Y%m%d-%H%M%S-%f')}"
+    src = sqlite3.connect(source)
+    dst = sqlite3.connect(backup)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.chmod(backup, 0o600)
+    for old in sorted(glob.glob(f"{source}.backup-*"))[:-BACKUP_KEEP]:
         try:
             os.remove(old)
         except OSError:
@@ -303,12 +312,12 @@ async def draft_save(request: Request):
         return _fail("'providers' must be a JSON object")
     if routes is not None and not isinstance(routes, list):
         return _fail("'routes' must be a JSON array")
-    providers_path, routes_path = _draft_paths(path)
+    profile = _profile_of(path)
     try:
         if providers is not None:
-            _atomic_text(providers_path, json.dumps(providers, ensure_ascii=False, indent=2))
+            db.set_draft(path, profile, "providers", providers)
         if routes is not None:
-            _atomic_text(routes_path, yaml.safe_dump(routes, allow_unicode=True, sort_keys=False))
+            db.set_draft(path, profile, "routes", routes)
     except Exception as exc:
         return _fail(f"failed to write draft: {exc}", 500)
     return JSONResponse({"ok": True})
@@ -330,12 +339,12 @@ async def draft_apply(request: Request):
     if err:
         return err
 
-    providers_path, routes_path = _draft_paths(path)
+    profile = _profile_of(path)
     try:
         if providers is not None:
-            _atomic_text(providers_path, json.dumps(providers, ensure_ascii=False, indent=2))
+            db.set_draft(path, profile, "providers", providers)
         if routes is not None:
-            _atomic_text(routes_path, yaml.safe_dump(routes, allow_unicode=True, sort_keys=False))
+            db.set_draft(path, profile, "routes", routes)
         data = read_raw_config(path)
     except Exception as exc:
         return _fail(f"failed to read config: {exc}", 500)
@@ -345,25 +354,20 @@ async def draft_apply(request: Request):
         data["routes"] = routes
     data["config_version"] = CURRENT_CONFIG_VERSION
 
-    tmp = f"{path}.tmp-{time.time_ns()}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-        load_config(tmp)
+        parse_config_raw(data, path)
     except Exception as exc:
-        _unlink(tmp)
         return _fail(f"config rejected: {exc}", 400)
 
     try:
         backup = _backup(path)
-        os.replace(tmp, path)
+        db.save_raw(path, data)
     except Exception as exc:
-        _unlink(tmp)
         return _fail(f"failed to write config: {exc}", 500)
     if providers is not None:
-        _unlink(providers_path)
+        db.delete_draft(path, profile, "providers")
     if routes is not None:
-        _unlink(routes_path)
+        db.delete_draft(path, profile, "routes")
     return JSONResponse({"ok": True, "backup": os.path.basename(backup) if backup else None})
 
 
@@ -401,7 +405,7 @@ async def client_keys_list(request: Request) -> JSONResponse:
     return JSONResponse({
         "ok": True,
         "profile": getattr(request.app.state, "profile", "default"),
-        "path": os.path.abspath(path),
+        "path": os.path.abspath(db.db_path(path)),
         "client_keys": keys,
     })
 
@@ -425,19 +429,14 @@ async def client_keys_save(request: Request) -> JSONResponse:
         data.pop("client_keys", None)
     data["config_version"] = CURRENT_CONFIG_VERSION
 
-    tmp = f"{path}.tmp-{time.time_ns()}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-        load_config(tmp)
+        parse_config_raw(data, path)
     except Exception as exc:
-        _unlink(tmp)
         return _fail(f"config rejected: {exc}", 400)
     try:
         backup = _backup(path)
-        os.replace(tmp, path)
+        db.save_raw(path, data)
     except Exception as exc:
-        _unlink(tmp)
         return _fail(f"failed to write config: {exc}", 500)
     return JSONResponse({"ok": True, "backup": os.path.basename(backup) if backup else None})
 
@@ -533,7 +532,7 @@ async def ui_save(request: Request):
             return _fail("'canvas' must be {'routes': [...], 'models': [...]} with numeric x/y")
         ui["canvas"] = canvas
     try:
-        _atomic_text(_ui_path(path), json.dumps(ui, ensure_ascii=False, indent=2))
+        db.set_pref(path, _profile_of(path), "ui", ui)
     except Exception as exc:
         return _fail(f"failed to save ui preferences: {exc}", 500)
     return JSONResponse({"ok": True, "ui": ui})
@@ -652,7 +651,7 @@ async def profiles_delete(request: Request):
         return _fail("server was started without a config path", 500)
     if name not in list_profiles(base):
         return _fail(f"unknown profile {name!r}")
-    _unlink(profile_path(base, name))
+    db.delete_profile(base, name)
     if getattr(request.app.state, "profile", None) == name:
         set_active(base, None)
         err = _reload_effective(request)
@@ -677,10 +676,7 @@ async def profiles_export(request: Request):
         return _fail("server was started without a config path", 500)
     try:
         if name == "default":
-            path = _config_path(request)
-            if not path:
-                return _fail("server was started without a config path", 500)
-            raw = read_raw_config(path)
+            raw = read_raw_config(base)
         else:
             if name not in list_profiles(base):
                 return _fail(f"unknown profile {name!r}")
@@ -740,15 +736,10 @@ async def profiles_import(request: Request):
         return _fail("server was started without a config path", 500)
     if name in list_profiles(base):
         return _fail(f"profile {name!r} already exists")
-    tmp = f"{base}.tmp-{time.time_ns()}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
-        load_config(tmp)
+        parse_config_raw(payload, name)
     except Exception as exc:
         return _fail(f"config rejected: {exc}", 400)
-    finally:
-        _unlink(tmp)
     save_profile(base, name, payload)
     return JSONResponse({"ok": True, "name": name})
 
@@ -1102,7 +1093,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
   <h3>客户端 API key</h3>
   <div class="ck-context">
     <div>当前 Profile：<b id="ck-profile">-</b></div>
-    <div>对应配置：<code id="ck-path">-</code></div>
+    <div>对应数据库：<code id="ck-path">-</code></div>
   </div>
   <div class="ck-addrow">
     <input id="ck-name" type="text" placeholder="输入名称，例如 alice" spellcheck="false" autocomplete="off">

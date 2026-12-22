@@ -352,4 +352,4 @@ class StatsEndpointTests(unittest.IsolatedAsyncioTestCase):
 
 class StatsPathTests(unittest.TestCase):
     def test_stats_path_next_to_config(self):
-        self.assertTrue(stats_path("/tmp/x/config.yaml").endswith("config.stats.db"))
+        self.assertTrue(stats_path("/tmp/x/config.yaml").endswith("flexgate.db"))

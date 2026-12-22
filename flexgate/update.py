@@ -22,6 +22,7 @@ import sys
 import urllib.request
 
 from flexgate import __version__
+from flexgate.config import config_exists
 from flexgate.migrate import CURRENT_CONFIG_VERSION, migrate_config_file, read_raw_config, detect_config_version, pending_steps
 from flexgate.ui import bold, dim, green, ok, red, yellow
 
@@ -68,33 +69,24 @@ def detect_installer() -> tuple[str, list[str]] | None:
 UPDATE_CHECK_INTERVAL = 24 * 3600  # seconds between PyPI lookups
 
 
-def _update_check_cache_path() -> str:
-    import os
-
-    from flexgate.config import FLEXGATE_HOME
-    return os.path.join(FLEXGATE_HOME, "update-check.json")
-
-
 def latest_version_cached(interval: float = UPDATE_CHECK_INTERVAL) -> str | None:
-    """Latest PyPI version, cached on disk; None on any failure."""
+    """Latest PyPI version, cached in the system database; None on failure."""
     import os
     import time
+    from flexgate import db
+    from flexgate.config import get_default_config_path
 
-    path = _update_check_cache_path()
+    config_path = get_default_config_path()
     try:
-        with open(path) as f:
-            cache = json.load(f)
-        if time.time() - float(cache.get("checked_at", 0)) < interval:
+        cache = db.get_kv(config_path, "update", "latest", None)
+        if isinstance(cache, dict) and time.time() - float(cache.get("checked_at", 0)) < interval:
             return cache.get("latest") or None
     except Exception:
         pass
 
     latest = fetch_latest_version(timeout=1.5)
     try:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"checked_at": time.time(), "latest": latest}, f)
-        os.replace(tmp, path)
+        db.set_kv(config_path, "update", "latest", {"checked_at": time.time(), "latest": latest})
     except Exception:
         pass
     return latest
@@ -237,7 +229,7 @@ def run_update(
             code = subprocess.run(cmd, env=env).returncode
         return finish(code or (1 if failures else 0))
 
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         say(f"{bold('Config:')} {config_path} not found — nothing to migrate.")
         report["config"] = {"error": f"{config_path} not found"}
         return finish(1 if failures else 0)

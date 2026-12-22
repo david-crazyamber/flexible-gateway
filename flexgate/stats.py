@@ -19,7 +19,8 @@ from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
-STATS_NAME = "config.stats.db"
+STATS_NAME = "flexgate.db"
+LEGACY_STATS_NAME = "config.stats.db"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS events (
@@ -37,7 +38,9 @@ CREATE INDEX IF NOT EXISTS idx_events_profile_pattern_ts ON events(profile, patt
 
 
 def stats_path(config_path: str) -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(config_path)), STATS_NAME)
+    from flexgate import db
+
+    return db.db_path(config_path)
 
 
 def _day_counts(vals) -> dict:
@@ -85,10 +88,11 @@ class StatsStore:
         return conn
 
     def _open(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL")
-        # shortcut: pre-profile DBs lack the profile column (so the schema
-        # index below would fail) — add it first; existing rows are 'default'.
+        from flexgate import db
+
+        conn = db.connect(self.path)
+        # shortcut: pre-profile DBs lack the profile column — add it first;
+        # existing rows are 'default'.
         cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
         if cols and "profile" not in cols:
             conn.execute(
@@ -101,11 +105,42 @@ class StatsStore:
         conn.executescript(_SCHEMA)
         conn.execute("DROP INDEX IF EXISTS idx_events_pattern_ts")
         conn.commit()
-        for suffix in ("", "-wal", "-shm"):
-            p = self.path + suffix
-            if os.path.exists(p):
-                os.chmod(p, 0o600)
+        self._migrate_legacy_events(conn)
         return conn
+
+    def _migrate_legacy_events(self, conn: sqlite3.Connection) -> None:
+        legacy = os.path.join(os.path.dirname(self.path), LEGACY_STATS_NAME)
+        if self.path.endswith(LEGACY_STATS_NAME) or not os.path.exists(legacy):
+            return
+        try:
+            if conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]:
+                return
+            old = sqlite3.connect(legacy)
+            try:
+                cols = [r[1] for r in old.execute("PRAGMA table_info(events)").fetchall()]
+                if not cols:
+                    return
+                prof = "profile" if "profile" in cols else "'default'"
+                client = "client_key" if "client_key" in cols else "''"
+                rows = old.execute(
+                    f"SELECT ts, day, {prof}, {client}, pattern, model, input_tokens, output_tokens FROM events"
+                ).fetchall()
+            finally:
+                old.close()
+            conn.executemany(
+                "INSERT INTO events (ts, day, profile, client_key, pattern, model, "
+                "input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            conn.commit()
+        except sqlite3.Error:
+            logger.warning("legacy stats migration failed", exc_info=True)
+            return
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.remove(legacy + suffix)
+            except OSError:
+                pass
 
     def record(
         self,

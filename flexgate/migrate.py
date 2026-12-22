@@ -211,10 +211,11 @@ def migrate_data(data: dict) -> tuple[dict, list[str]]:
 
 
 def read_raw_config(path: str) -> dict:
-    import yaml
+    from flexgate import db
 
-    with open(path) as f:
-        raw = yaml.safe_load(f)
+    raw = db.load_raw(path)
+    if raw is None:
+        raise FileNotFoundError(f"Config not found: {path}")
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must be a YAML mapping")
     return raw
@@ -240,21 +241,21 @@ def migrate_config_file(path: str, *, backup: bool = True) -> MigrationResult:
 
     data, applied = migrate_data(data)
 
-    if backup:
-        backup_path = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
-        shutil.copy2(path, backup_path)
-        result.backup_path = backup_path
-
-    # Keep config_version at the top for readability.
     out = {"config_version": data.pop("config_version")}
     out.update(data)
 
-    import yaml
+    if backup:
+        from flexgate import db
 
-    tmp_path = f"{path}.tmp-{os.getpid()}"
-    with open(tmp_path, "w") as f:
-        yaml.dump(out, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-    os.replace(tmp_path, path)
+        source = path if os.path.exists(path) else db.db_path(path)
+        backup_path = f"{source}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+        if os.path.exists(source):
+            shutil.copy2(source, backup_path)
+            result.backup_path = backup_path
+
+    from flexgate import db
+
+    db.save_raw(path, out)
 
     result.applied = applied
     result.changed = True

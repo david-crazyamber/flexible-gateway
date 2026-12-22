@@ -15,7 +15,7 @@ import shutil
 import sys
 import time
 
-from flexgate.config import ensure_home_dir
+from flexgate.config import config_exists, ensure_home_dir
 from flexgate.ui import cyan, dim, err, ok, yellow
 
 DOC_NAME = "config.yaml"
@@ -55,7 +55,7 @@ def sync_push(config_path: str, dry_run: bool = False, as_json: bool = False) ->
     """Upload the local config.yaml to the confsync server."""
     from flexgate.ui import emit_json, json_fail
 
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         message = f"No config at {config_path} — nothing to push."
         if as_json:
             json_fail(message)
@@ -78,8 +78,13 @@ def sync_push(config_path: str, dry_run: bool = False, as_json: bool = False) ->
               f"{dim(f'{app}/{DOC_NAME} on {client.server_url}')} (no upload).")
         return report
 
-    with open(config_path, encoding="utf-8") as f:
-        content = f.read()
+    import yaml
+    from flexgate.migrate import read_raw_config
+
+    content = yaml.safe_dump(
+        read_raw_config(config_path), allow_unicode=True, sort_keys=False,
+        default_flow_style=False,
+    )
     with client:
         try:
             version = client.push(app, DOC_NAME, content)
@@ -100,10 +105,40 @@ def sync_push(config_path: str, dry_run: bool = False, as_json: bool = False) ->
     return report
 
 
+def _remote_raw(remote_text: str) -> dict:
+    import yaml
+
+    raw = yaml.safe_load(remote_text)
+    if not isinstance(raw, dict):
+        raise ValueError("remote config is not a YAML mapping")
+    return raw
+
+
+def _backup_db(config_path: str) -> str | None:
+    import sqlite3
+    from flexgate import db
+
+    source = db.db_path(config_path)
+    if not os.path.exists(source):
+        return None
+    backup = f"{source}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
+    src = sqlite3.connect(source)
+    dst = sqlite3.connect(backup)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.chmod(backup, 0o600)
+    return backup
+
+
 def _bootstrap_pull(client, app: str, config_path: str, remote_text: str, as_json: bool = False) -> dict:
+    from flexgate import db
+
     ensure_home_dir()
-    with open(config_path, "w", encoding="utf-8") as f:
-        f.write(remote_text)
+    os.makedirs(os.path.dirname(os.path.abspath(config_path)), exist_ok=True)
+    db.save_raw(config_path, _remote_raw(remote_text))
     report = {"result": "bootstrapped", "backup": None}
     if as_json:
         return report
@@ -112,14 +147,14 @@ def _bootstrap_pull(client, app: str, config_path: str, remote_text: str, as_jso
 
 
 def _full_pull(client, app: str, config_path: str, remote_text: str, as_json: bool = False) -> dict:
-    backup = f"{config_path}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
-    shutil.copy2(config_path, backup)
-    with open(config_path, "w", encoding="utf-8") as f:
-        f.write(remote_text)
+    from flexgate import db
+
+    backup = _backup_db(config_path)
+    db.save_raw(config_path, _remote_raw(remote_text))
     report = {"result": "replaced", "backup": backup}
     if as_json:
         return report
-    ok(f"replaced {cyan(config_path)} with {dim(f'{app}/{DOC_NAME}')} (backup: {dim(backup)})")
+    ok(f"replaced {cyan(config_path)} with {dim(f'{app}/{DOC_NAME}')} (backup: {dim(backup or 'none')})")
     return report
 
 
@@ -149,7 +184,7 @@ def sync_pull(config_path: str, dry_run: bool = False, as_json: bool = False) ->
             return None
         return {**report, **payload}
 
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         if dry_run:
             payload = {"result": "would-bootstrap"}
             if not as_json:

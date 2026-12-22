@@ -553,15 +553,14 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
     return routes
 
 
-def load_config(path: str | None = None) -> GatewayConfig:
-    import yaml
+def config_exists(path: str | None = None) -> bool:
+    from flexgate import db
 
-    if path is None:
-        path = get_default_config_path()
+    return db.exists(path or get_default_config_path())
 
-    with open(path) as f:
-        raw = yaml.safe_load(f)
 
+def parse_config_raw(raw: object, path: str = "<config>") -> GatewayConfig:
+    """Validate and build a GatewayConfig from a raw config mapping."""
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must be a YAML mapping")
 
@@ -630,6 +629,19 @@ def load_config(path: str | None = None) -> GatewayConfig:
             api_timeout_ms=cs.get("api_timeout_ms", cfg.claude_settings.api_timeout_ms),
         )
 
+    return cfg
+
+
+def load_config(path: str | None = None) -> GatewayConfig:
+    from flexgate import db
+
+    if path is None:
+        path = get_default_config_path()
+    raw = db.load_raw(path)
+    if raw is None:
+        raise FileNotFoundError(f"Config not found: {path}")
+    cfg = parse_config_raw(raw, path)
+    cfg.source_path = os.path.abspath(path)
     return cfg
 
 
@@ -767,8 +779,9 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
             })
         data["schedule"] = schedule_data
 
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    from flexgate import db
+
+    db.save_raw(path, data)
 
 
 TIER_PATTERNS: dict[str, str] = {

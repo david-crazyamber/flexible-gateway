@@ -16,7 +16,7 @@ import sys
 from dataclasses import dataclass
 
 from flexgate import __version__
-from flexgate.config import is_placeholder_key, load_config
+from flexgate.config import config_exists, is_placeholder_key, load_config
 from flexgate.migrate import (
     CURRENT_CONFIG_VERSION,
     detect_config_version,
@@ -60,7 +60,7 @@ def _check_package(findings: list[Finding], offline: bool) -> None:
 
 def _load_validated_config(config_path: str, findings: list[Finding]):
     """Add findings for config existence/parse/schema. Returns GatewayConfig or None."""
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         findings.append(Finding(FAIL, "Config file",
                                 f"{config_path} not found — run 'flexgate config init'"))
         return None

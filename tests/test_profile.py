@@ -9,6 +9,7 @@ import httpx
 import yaml
 
 from flexgate.config import load_config
+from flexgate import db
 from flexgate.profile import (
     active_profile,
     decrypt_profile,
@@ -88,20 +89,24 @@ class MarkerTests(unittest.TestCase):
         path, name = effective_config_path(self.base)
         self.assertEqual((path, name), (self.base, "default"))
 
-    def test_marker_file_is_0600(self):
+    def test_database_and_key_are_0600(self):
         save_profile(self.base, "work", {"providers": {}, "routes": []})
         set_active(self.base, "work")
-        mode = stat.S_IMODE(os.stat(os.path.join(self.dir.name, "profiles", "active")).st_mode)
-        self.assertEqual(mode, 0o600)
+        self.assertEqual(
+            stat.S_IMODE(os.stat(db.db_path(self.base)).st_mode), 0o600
+        )
+        self.assertEqual(
+            stat.S_IMODE(os.stat(db.key_path(self.base)).st_mode), 0o600
+        )
 
     def test_save_and_read_profile(self):
-        raw = {"providers": {"p": {"base_url": "https://x", "api_keys": ["k"]}}, "routes": []}
+        raw = {"providers": {"p": {"base_url": "https://x", "api_keys": ["k-secret"]}}, "routes": []}
         save_profile(self.base, "work", raw)
         self.assertEqual(list_profiles(self.base), ["work"])
         got = read_profile(self.base, "work")
         self.assertEqual(got["providers"]["p"]["base_url"], "https://x")
-        mode = stat.S_IMODE(os.stat(profile_path(self.base, "work")).st_mode)
-        self.assertEqual(mode, 0o600)
+        with open(db.db_path(self.base), "rb") as f:
+            self.assertNotIn(b"k-secret", f.read())
 
 
 class CryptoTests(unittest.TestCase):
@@ -176,18 +181,14 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.json()["active"], "work")
         self.assertEqual(self.app.state.profile, "work")
         self.assertTrue(self.app.state.config_path.endswith(os.path.join("profiles", "work.yaml")))
-        with open(os.path.join(self.dir.name, "profiles", "active")) as f:
-            self.assertEqual(f.read().strip(), "work")
+        self.assertEqual(active_profile(self.base), "work")
 
     async def test_switch_routes_to_profile_provider(self):
         await self.client.post("/config/api/profiles/new", json={"name": "work"})
         # make the profile visibly different, then hot-switch back to it
-        pp = profile_path(self.base, "work")
-        with open(pp) as f:
-            raw = yaml.safe_load(f)
+        raw = read_profile(self.base, "work")
         raw["providers"]["p1"]["base_url"] = "https://p2.example/anthropic"
-        with open(pp, "w") as f:
-            yaml.safe_dump(raw, f)
+        save_profile(self.base, "work", raw)
         resp = await self.client.post(
             "/config/api/profiles/switch", json={"name": "default"}
         )
@@ -216,7 +217,7 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(resp.json()["ok"])
         self.assertEqual(resp.json()["active"], "default")
         self.assertEqual(self.app.state.profile, "default")
-        self.assertFalse(os.path.exists(profile_path(self.base, "work")))
+        self.assertNotIn("work", list_profiles(self.base))
 
     async def test_export_import_roundtrip(self):
         resp = await self.client.post(
