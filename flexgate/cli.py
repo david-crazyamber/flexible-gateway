@@ -189,7 +189,7 @@ def _provider_json(name: str, prov: ProviderConfig) -> dict:
 
 
 def cmd_run(args: argparse.Namespace) -> None:
-    run_server(args.config, args.port)
+    run_server(args.config, args.port, args.host)
 
 
 # ── status (providers / fallback / usage / routes) ─────────────────
@@ -1811,6 +1811,11 @@ def main() -> None:
         type=int,
         default=None,
         help="Override listen port for this foreground run only",
+    )
+    run_p.add_argument(
+        "--host",
+        default=None,
+        help="Override listen host for this foreground run only",
     )
     check_p = sub.add_parser(
         "check",

@@ -133,6 +133,23 @@ flexgate service install
 
 从源码安装则用：`uv tool install -e .`
 
+### Docker
+
+容器只需要挂载 `data/` 一个目录（`config.yaml`、`profiles/`、统计数据库、
+usage 缓存都在里面）：
+
+```bash
+docker build -t flexgate .
+docker compose up -d --no-build
+# 首次使用先初始化配置：
+docker compose run --rm flexgate config init
+```
+
+容器内用 `flexgate run --host 0.0.0.0 --port 9927` 启动，compose 把宿主
+19927 映射到容器 9927，不占用本地服务的 9927，两边可同时运行（把客户端
+`ANTHROPIC_BASE_URL` 指到 19927 即可切到容器通道）。配置里的
+`server.host` 不用改，`--host` 只在本次进程内覆盖。
+
 ## 快速开始
 
 ```bash

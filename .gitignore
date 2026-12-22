@@ -25,3 +25,5 @@ config.draft.providers.json
 config.draft.routes.yml
 config.ui.json
 config.stats.db*
+
+data/

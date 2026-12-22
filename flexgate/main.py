@@ -29,7 +29,7 @@ class _FlexgateServer(uvicorn.Server):
                 )
 
 
-def run_server(config_path: str, port: int | None) -> None:
+def run_server(config_path: str, port: int | None, host: str | None = None) -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -48,7 +48,7 @@ def run_server(config_path: str, port: int | None) -> None:
     )
     server_config = uvicorn.Config(
         app,
-        host=gateway_config.server.host,
+        host=host or gateway_config.server.host,
         port=port,
         log_level="info",
     )
@@ -59,5 +59,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=None)
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--host", default=None)
     args = parser.parse_args()
-    run_server(args.config, args.port)
+    run_server(args.config, args.port, args.host)

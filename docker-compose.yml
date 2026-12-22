@@ -1,0 +1,11 @@
+services:
+  flexgate:
+    build: .
+    image: flexgate:latest
+    container_name: flexgate
+    command: ["--host", "0.0.0.0", "--port", "9927"]
+    ports:
+      - "19927:9927"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
