@@ -79,13 +79,10 @@ class DatabaseTests(unittest.TestCase):
         conn.commit()
         conn.close()
         store = StatsStore(db.db_path(self.base))
-        try:
-            entry = store.snapshot("work")["^claude-sonnet"]
-            self.assertEqual(entry["all"]["requests"], 1)
-            self.assertEqual(entry["all"]["input_tokens"], 7)
-            self.assertEqual(store.key_totals("work")["all"][0]["key"], "alice")
-        finally:
-            store.close()
+        entry = store.snapshot("work")["^claude-sonnet"]
+        self.assertEqual(entry["all"]["requests"], 1)
+        self.assertEqual(entry["all"]["input_tokens"], 7)
+        self.assertEqual(store.key_totals("work")["all"][0]["key"], "alice")
         self.assertFalse(os.path.exists(legacy))
 
 

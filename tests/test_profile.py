@@ -149,8 +149,10 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.app = create_app(
             load_config(self.base), config_path=self.base, base_config_path=self.base
         )
+        self.app.state.admin_tokens.add("test-token")
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver",
+            headers={"authorization": "Bearer test-token"},
         )
         self.seen_urls = []
 

@@ -115,21 +115,13 @@ def _remote_raw(remote_text: str) -> dict:
 
 
 def _backup_db(config_path: str) -> str | None:
-    import sqlite3
     from flexgate import db
 
     source = db.db_path(config_path)
     if not os.path.exists(source):
         return None
     backup = f"{source}.bak-{time.strftime('%Y%m%d-%H%M%S')}"
-    src = sqlite3.connect(source)
-    dst = sqlite3.connect(backup)
-    try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
-    os.chmod(backup, 0o600)
+    db.backup_db(source, backup)
     return backup
 
 

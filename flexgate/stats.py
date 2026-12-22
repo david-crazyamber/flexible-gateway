@@ -17,24 +17,13 @@ import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
 
+from flexgate import db
+
 logger = logging.getLogger(__name__)
 
 STATS_NAME = "flexgate.db"
 LEGACY_STATS_NAME = "config.stats.db"
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS events (
-  ts INTEGER NOT NULL,
-  day TEXT NOT NULL,
-  profile TEXT NOT NULL DEFAULT 'default',
-  client_key TEXT NOT NULL DEFAULT '',
-  pattern TEXT NOT NULL,
-  model TEXT NOT NULL,
-  input_tokens INTEGER NOT NULL DEFAULT 0,
-  output_tokens INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_events_profile_pattern_ts ON events(profile, pattern, ts);
-"""
 
 
 def stats_path(config_path: str) -> str:
@@ -72,41 +61,8 @@ class StatsStore:
 
     def __init__(self, path: str) -> None:
         self.path = path
-        self._conn = self._connect()
-
-    def _connect(self) -> sqlite3.Connection:
-        try:
-            conn = self._open()
-        except sqlite3.DatabaseError:
-            # shortcut: corrupt file (not a valid DB) — rebuild an empty store.
-            for suffix in ("", "-wal", "-shm"):
-                try:
-                    os.remove(self.path + suffix)
-                except OSError:
-                    pass
-            conn = self._open()
-        return conn
-
-    def _open(self) -> sqlite3.Connection:
-        from flexgate import db
-
-        conn = db.connect(self.path)
-        # shortcut: pre-profile DBs lack the profile column — add it first;
-        # existing rows are 'default'.
-        cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
-        if cols and "profile" not in cols:
-            conn.execute(
-                "ALTER TABLE events ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'"
-            )
-        if cols and "client_key" not in cols:
-            conn.execute(
-                "ALTER TABLE events ADD COLUMN client_key TEXT NOT NULL DEFAULT ''"
-            )
-        conn.executescript(_SCHEMA)
-        conn.execute("DROP INDEX IF EXISTS idx_events_pattern_ts")
-        conn.commit()
-        self._migrate_legacy_events(conn)
-        return conn
+        with db.connection(path) as conn:
+            self._migrate_legacy_events(conn)
 
     def _migrate_legacy_events(self, conn: sqlite3.Connection) -> None:
         legacy = os.path.join(os.path.dirname(self.path), LEGACY_STATS_NAME)
@@ -115,8 +71,7 @@ class StatsStore:
         try:
             if conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]:
                 return
-            old = sqlite3.connect(legacy)
-            try:
+            with db.plain_connection(legacy) as old:
                 cols = [r[1] for r in old.execute("PRAGMA table_info(events)").fetchall()]
                 if not cols:
                     return
@@ -125,8 +80,6 @@ class StatsStore:
                 rows = old.execute(
                     f"SELECT ts, day, {prof}, {client}, pattern, model, input_tokens, output_tokens FROM events"
                 ).fetchall()
-            finally:
-                old.close()
             conn.executemany(
                 "INSERT INTO events (ts, day, profile, client_key, pattern, model, "
                 "input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -154,22 +107,24 @@ class StatsStore:
         # Stats must never break request serving.
         try:
             day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-            self._conn.execute(
-                "INSERT INTO events "
-                "(ts, day, profile, client_key, pattern, model, input_tokens, output_tokens) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    int(time.time()), day, profile, client_key, pattern, model,
-                    int(input_tokens or 0), int(output_tokens or 0),
-                ),
-            )
-            self._conn.commit()
+            with db.connection(self.path) as conn:
+                conn.execute(
+                    "INSERT INTO events "
+                    "(ts, day, profile, client_key, pattern, model, input_tokens, output_tokens) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        int(time.time()), day, profile, client_key, pattern, model,
+                        int(input_tokens or 0), int(output_tokens or 0),
+                    ),
+                )
+                conn.commit()
         except sqlite3.Error:
             logger.warning("stats record failed", exc_info=True)
 
     def clear(self, profile: str = "default") -> None:
-        self._conn.execute("DELETE FROM events WHERE profile = ?", (profile,))
-        self._conn.commit()
+        with db.connection(self.path) as conn:
+            conn.execute("DELETE FROM events WHERE profile = ?", (profile,))
+            conn.commit()
 
     def _period(
         self,
@@ -179,20 +134,29 @@ class StatsStore:
         params: list,
         days: list[str] | None = None,
     ) -> dict:
-        rows = self._conn.execute(
-            "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
-            f"FROM events WHERE profile = ? AND {where} GROUP BY model ORDER BY COUNT(*) DESC",
-            [profile] + params,
-        ).fetchall()
+        with db.connection(self.path) as conn:
+            rows = conn.execute(
+                "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
+                f"FROM events WHERE profile = ? AND {where} GROUP BY model ORDER BY COUNT(*) DESC",
+                [profile] + params,
+            ).fetchall()
+            key_rows = conn.execute(
+                "SELECT client_key, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
+                f"FROM events WHERE profile = ? AND {where} GROUP BY client_key ORDER BY COUNT(*) DESC",
+                [profile] + params,
+            ).fetchall()
+            by_day_rows = []
+            if days is not None:
+                by_day_rows = conn.execute(
+                    "SELECT day, model, COUNT(*), COALESCE(SUM(input_tokens),0), "
+                    f"COALESCE(SUM(output_tokens),0) FROM events "
+                    f"WHERE profile = ? AND {where} GROUP BY day, model",
+                    [profile] + params,
+                ).fetchall()
         models = [
             {"model": m, "requests": n, "input_tokens": i, "output_tokens": o}
             for (m, n, i, o) in rows
         ]
-        key_rows = self._conn.execute(
-            "SELECT client_key, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
-            f"FROM events WHERE profile = ? AND {where} GROUP BY client_key ORDER BY COUNT(*) DESC",
-            [profile] + params,
-        ).fetchall()
         out = {
             "requests": sum(m["requests"] for m in models),
             "input_tokens": sum(m["input_tokens"] for m in models),
@@ -209,15 +173,7 @@ class StatsStore:
             ],
         }
         if days is not None:
-            by_day = {
-                (d, m): (n, i, o)
-                for (d, m, n, i, o) in self._conn.execute(
-                    "SELECT day, model, COUNT(*), COALESCE(SUM(input_tokens),0), "
-                    f"COALESCE(SUM(output_tokens),0) FROM events "
-                    f"WHERE profile = ? AND {where} GROUP BY day, model",
-                    [profile] + params,
-                ).fetchall()
-            }
+            by_day = {(d, m): (n, i, o) for (d, m, n, i, o) in by_day_rows}
             out["days"] = [
                 {
                     "day": d,
@@ -240,37 +196,39 @@ class StatsStore:
             "all": ("1 = 1", []),
         }
         out: dict[str, dict] = {}
-        for label, (where, params) in periods.items():
-            rows = self._conn.execute(
-                "SELECT client_key, COUNT(*), COALESCE(SUM(input_tokens),0), "
-                f"COALESCE(SUM(output_tokens),0) FROM events WHERE profile = ? AND {where} "
-                "GROUP BY client_key ORDER BY COUNT(*) DESC",
-                [profile] + params,
-            ).fetchall()
-            out[label] = [
-                {
-                    "key": k or "(no key)",
-                    "requests": n,
-                    "input_tokens": i,
-                    "output_tokens": o,
-                }
-                for (k, n, i, o) in rows
-            ]
+        with db.connection(self.path) as conn:
+            for label, (where, params) in periods.items():
+                rows = conn.execute(
+                    "SELECT client_key, COUNT(*), COALESCE(SUM(input_tokens),0), "
+                    f"COALESCE(SUM(output_tokens),0) FROM events WHERE profile = ? AND {where} "
+                    "GROUP BY client_key ORDER BY COUNT(*) DESC",
+                    [profile] + params,
+                ).fetchall()
+                out[label] = [
+                    {
+                        "key": k or "(no key)",
+                        "requests": n,
+                        "input_tokens": i,
+                        "output_tokens": o,
+                    }
+                    for (k, n, i, o) in rows
+                ]
         return out
 
     def snapshot(self, profile: str = "default", extra_patterns: list[str] | None = None) -> dict:
         today, monday, month_start, month = _today_labels()
         week_days = _date_range(monday, today)
         month_days = _date_range(month_start, today)
-        observed = [
-            p for (p,) in self._conn.execute(
-                "SELECT p.pattern FROM (SELECT DISTINCT pattern FROM events "
-                "WHERE profile = ?) p "
-                "JOIN (SELECT pattern, MIN(ts) AS first_ts FROM events WHERE profile = ? "
-                "GROUP BY pattern) m ON m.pattern = p.pattern ORDER BY m.first_ts",
-                [profile, profile],
-            ).fetchall()
-        ]
+        with db.connection(self.path) as conn:
+            observed = [
+                p for (p,) in conn.execute(
+                    "SELECT p.pattern FROM (SELECT DISTINCT pattern FROM events "
+                    "WHERE profile = ?) p "
+                    "JOIN (SELECT pattern, MIN(ts) AS first_ts FROM events WHERE profile = ? "
+                    "GROUP BY pattern) m ON m.pattern = p.pattern ORDER BY m.first_ts",
+                    [profile, profile],
+                ).fetchall()
+            ]
         patterns = list(extra_patterns or [])
         patterns += [p for p in observed if p not in patterns]
         out: dict[str, dict] = {}
@@ -286,12 +244,6 @@ class StatsStore:
                 "all": self._period(profile, pattern, "pattern = ?", [pattern]),
             }
         return out
-
-    def close(self) -> None:
-        try:
-            self._conn.close()
-        except sqlite3.Error:
-            pass
 
 
 def load_stats(config_path: str) -> StatsStore:

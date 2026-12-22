@@ -221,15 +221,15 @@ class ClientKeyServerTests(unittest.IsolatedAsyncioTestCase):
 
         self.mock = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         self.app.state.client = self.mock
+        self.app.state.admin_tokens.add("test-token")
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver",
+            headers={"authorization": "Bearer test-token"},
         )
 
     async def asyncTearDown(self):
         await self.mock.aclose()
         await self.client.aclose()
-        if self.app.state.stats is not None:
-            self.app.state.stats.close()
         self.dir.cleanup()
 
     async def test_missing_or_invalid_key_is_rejected(self):
@@ -320,6 +320,7 @@ class ClientKeyServerTests(unittest.IsolatedAsyncioTestCase):
         os.makedirs(open_dir, exist_ok=True)
         path = _write_config(open_dir, _config_data())
         app = create_app(load_config(path), config_path=path)
+        app.state.admin_tokens.add("test-token")
         app.state.client = self.mock
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://testserver"
@@ -331,8 +332,6 @@ class ClientKeyServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resp.status_code, 200)
         finally:
             await client.aclose()
-            if app.state.stats is not None:
-                app.state.stats.close()
 
 
 class ClientKeyCliTests(unittest.TestCase):

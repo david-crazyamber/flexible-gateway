@@ -466,6 +466,7 @@ class QuotaScheduler:
         self._wall = clock_wall
         self._usage_fetcher = usage_fetcher
         self._states: dict[str, KeyRuntimeState] = {}
+        self._pool_last_dispatch: dict[tuple[str, tuple[str, str, int]], float] = {}
         self.prefix_cache = PrefixAffinityCache()
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -1071,17 +1072,22 @@ class QuotaScheduler:
             scored.append((avail, low_5h, exhausted, inflight, score, est_wait, pos, cand))
             by_binding[cand.binding] = (avail, low_5h, exhausted, inflight, score, est_wait, cand)
 
+        def _rank_key(item):
+            cand = item[7]
+            last = self._pool_last_dispatch.get((scope, cand.binding), 0.0)
+            return (item[3], -item[4], last, item[6])
+
         ready_sorted = sorted(
             [item for item in scored if item[0] and not item[1]],
-            key=lambda x: (x[3], -x[4], x[6]),
+            key=_rank_key,
         )
         low5h_sorted = sorted(
             [item for item in scored if item[0] and item[1]],
-            key=lambda x: (x[3], -x[4], x[6]),
+            key=_rank_key,
         )
         cooling_sorted = sorted(
             [item for item in scored if not item[0] and not item[2]],
-            key=lambda x: (-x[4], x[6]),
+            key=lambda x: (-x[4], self._pool_last_dispatch.get((scope, x[7].binding), 0.0), x[6]),
         )
         active_sorted = ready_sorted + low5h_sorted
         ranked_all = [item[7] for item in active_sorted] + [item[7] for item in cooling_sorted]
@@ -1399,12 +1405,13 @@ class QuotaScheduler:
         usage: UsageObservation | None = None,
     ) -> None:
         """Update overwrite prefix cache for a multi-target pool route."""
+        now_mono = self._mono()
+        self._pool_last_dispatch[(plan.scope, used.binding)] = now_mono
         if not sched_cfg.enabled or sched_cfg.prefix_sticky == "off":
             return
         if not plan.prefix_hashes:
             return
 
-        now_mono = self._mono()
         switched = (
             plan.matched_binding is not None
             and plan.matched_binding != used.binding

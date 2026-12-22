@@ -983,6 +983,29 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r_xh.status_code, 200)
                     self.assertEqual(captured_bodies[-1]["output_config"]["effort"], "max")
 
+    def test_pool_equal_targets_rotate_instead_of_starving_later_models(self):
+        # Several models on the same provider/key share one quota score; fresh
+        # sessions must rotate through them instead of pinning target #1.
+        sched_cfg = SchedulingConfig(enabled=True, prefix_sticky="weak", spread_new_requests=False)
+        prov = ProviderConfig(
+            "volcengine",
+            "https://volc.example",
+            [ApiKey("sk-volc-12345678")],
+            available_models=["deepseek-v4.1-flash", "glm-5.3-flash", "minimax-m4"],
+        )
+        targets = [(prov, m, 1.0) for m in prov.available_models]
+        mono = FakeClock(1000.0)
+        scheduler = QuotaScheduler(clock_mono=mono, clock_wall=FakeClock(1_800_000_000.0))
+        picked = []
+        for i in range(6):
+            body = {"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": f"fresh {i}"}]}
+            plan = scheduler.plan_pool_candidates("pool:^claude-sonnet", targets, body, sched_cfg)
+            picked.append(plan.candidates[0].model)
+            scheduler.record_pool_success(sched_cfg, plan, plan.candidates[0])
+            mono.advance(1.0)
+        self.assertEqual(picked[:3], prov.available_models)
+        self.assertEqual(set(picked), set(prov.available_models))
+
     def test_pool_low_5h_switches_to_ready_same_model_key_first(self):
         cfg = self._build_pool_config()
         route = cfg.routes[0]

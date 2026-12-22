@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import httpx
 import yaml
 
+from flexgate import db
 from flexgate.config import load_config
 from flexgate.proxy import handle_request
 from flexgate.router import resolve
@@ -57,15 +58,15 @@ class StatsStoreTests(unittest.TestCase):
         self.store = load_stats(os.path.join(self.dir.name, "config.yaml"))
 
     def tearDown(self):
-        self.store.close()
         self.dir.cleanup()
 
     def _insert(self, day: str, pattern: str = "^claude-sonnet", model: str = "m1", inp: int = 1, out: int = 2, ts: int = 0):
-        self.store._conn.execute(
-            "INSERT INTO events (ts, day, pattern, model, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)",
-            (ts or 1_700_000_000, day, pattern, model, inp, out),
-        )
-        self.store._conn.commit()
+        with db.connection(self.store.path) as conn:
+            conn.execute(
+                "INSERT INTO events (ts, day, pattern, model, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)",
+                (ts or 1_700_000_000, day, pattern, model, inp, out),
+            )
+            conn.commit()
 
     def test_record_and_snapshot(self):
         now = datetime.now(timezone.utc)
@@ -155,7 +156,6 @@ class StatsStoreTests(unittest.TestCase):
     def test_old_db_without_profile_column_migrates(self):
         import sqlite3
 
-        self.store.close()
         os.remove(self.store.path)
         conn = sqlite3.connect(self.store.path)
         conn.execute(
@@ -173,29 +173,24 @@ class StatsStoreTests(unittest.TestCase):
         conn.commit()
         conn.close()
         store = StatsStore(self.store.path)
-        try:
-            entry = store.snapshot()["^claude-sonnet"]
-            self.assertEqual(entry["all"]["requests"], 1)
-            self.assertEqual(entry["all"]["input_tokens"], 7)
-            store.record("^claude-sonnet", "m1", 1, 1, profile="other")
-            self.assertEqual(store.snapshot("other")["^claude-sonnet"]["all"]["requests"], 1)
-        finally:
-            store.close()
+        entry = store.snapshot()["^claude-sonnet"]
+        self.assertEqual(entry["all"]["requests"], 1)
+        self.assertEqual(entry["all"]["input_tokens"], 7)
+        store.record("^claude-sonnet", "m1", 1, 1, profile="other")
+        self.assertEqual(store.snapshot("other")["^claude-sonnet"]["all"]["requests"], 1)
 
     def test_file_permissions_0600(self):
         mode = stat.S_IMODE(os.stat(self.store.path).st_mode)
         self.assertEqual(mode, 0o600)
 
-    def test_corrupt_db_rebuilt_empty(self):
-        self.store.close()
+    def test_corrupt_db_not_deleted(self):
+        import sqlite3
+
         with open(self.store.path, "wb") as f:
             f.write(b"not a sqlite file at all")
-        store = StatsStore(self.store.path)
-        try:
-            store.record("^x", "m", 1, 1)
-            self.assertEqual(store.snapshot()["^x"]["all"]["requests"], 1)
-        finally:
-            store.close()
+        with self.assertRaises(sqlite3.DatabaseError):
+            StatsStore(self.store.path)
+        self.assertEqual(os.path.getsize(self.store.path), 24)
 
 
 class HandleRequestRecordTests(unittest.IsolatedAsyncioTestCase):
@@ -280,8 +275,10 @@ class StatsEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.path = _write_config(self.dir.name)
         self.app = create_app(load_config(self.path), config_path=self.path)
+        self.app.state.admin_tokens.add("test-token")
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver",
+            headers={"authorization": "Bearer test-token"},
         )
 
     async def asyncTearDown(self):

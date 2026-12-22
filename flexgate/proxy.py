@@ -127,6 +127,10 @@ def _strategy_order(scheduler, sched_cfg, candidates, route, targets, *, advance
         order = {(p.name, m): i for i, (p, m, _w) in enumerate(targets)}
         usable.sort(key=lambda c: order.get((c.provider.name, c.model), len(order)))
     else:  # round_robin
+        # Rotate over the stable config-target order, not the scheduler's
+        # dynamic ranking, or the cursor offsets skip targets entirely.
+        order = {(p.name, m): i for i, (p, m, _w) in enumerate(targets)}
+        usable.sort(key=lambda c: order.get((c.provider.name, c.model), len(order)))
         cursor = _round_robin_cursors.get(route.pattern.pattern, 0)
         if advance:
             _round_robin_cursors[route.pattern.pattern] = cursor + 1

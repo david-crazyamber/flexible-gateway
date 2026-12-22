@@ -29,7 +29,7 @@ import yaml
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
-from flexgate import __version__
+from flexgate import __version__, admin
 from flexgate.config import ApiKey, ProviderConfig, load_config, parse_config_raw
 from flexgate.healthcheck import _check_one, check_client_styles_async
 from flexgate.migrate import CURRENT_CONFIG_VERSION, read_raw_config
@@ -64,6 +64,88 @@ async def _json_request(request: Request):
         return await request.json(), None
     except Exception:
         return None, _fail("invalid JSON body")
+
+
+def _admin_tokens(request: Request) -> set[str]:
+    tokens = getattr(request.app.state, "admin_tokens", None)
+    if tokens is None:
+        tokens = set()
+        request.app.state.admin_tokens = tokens
+    return tokens
+
+
+def _request_token(request: Request) -> str:
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def admin_authorized(request: Request) -> bool:
+    token = _request_token(request)
+    return bool(token) and token in _admin_tokens(request)
+
+
+async def admin_status(request: Request) -> JSONResponse:
+    path = _config_path(request)
+    if not path:
+        return _fail("server was started without a config path", 500)
+    try:
+        configured = admin.is_configured(path)
+    except Exception as exc:
+        return _fail(f"failed to read admin state: {exc}", 500)
+    return JSONResponse({
+        "ok": True, "configured": configured, "authed": admin_authorized(request),
+    })
+
+
+async def admin_setup(request: Request) -> JSONResponse:
+    path = _config_path(request)
+    if not path:
+        return _fail("server was started without a config path", 500)
+    body, err = await _json_request(request)
+    if err:
+        return err
+    password = body.get("password") if isinstance(body, dict) else None
+    if not isinstance(password, str) or len(password) < 6:
+        return _fail("password must be at least 6 characters")
+    try:
+        if admin.is_configured(path):
+            return _fail("admin password already set", 409)
+        admin.set_password(path, password)
+    except Exception as exc:
+        return _fail(f"failed to save admin password: {exc}", 500)
+    token = admin.new_token()
+    _admin_tokens(request).add(token)
+    return JSONResponse({"ok": True, "token": token})
+
+
+async def admin_login(request: Request) -> JSONResponse:
+    path = _config_path(request)
+    if not path:
+        return _fail("server was started without a config path", 500)
+    body, err = await _json_request(request)
+    if err:
+        return err
+    password = body.get("password") if isinstance(body, dict) else None
+    if not isinstance(password, str):
+        return _fail("password is required")
+    try:
+        ok = admin.verify_password(path, password)
+    except Exception as exc:
+        return _fail(f"failed to read admin state: {exc}", 500)
+    if not ok:
+        return JSONResponse({"ok": False, "error": "invalid password"}, status_code=401)
+    token = admin.new_token()
+    _admin_tokens(request).add(token)
+    return JSONResponse({"ok": True, "token": token})
+
+
+async def admin_logout(request: Request) -> JSONResponse:
+    token = _request_token(request)
+    if token:
+        _admin_tokens(request).discard(token)
+    return JSONResponse({"ok": True})
 
 
 async def config_page(request: Request) -> HTMLResponse:
@@ -249,20 +331,11 @@ async def provider_models(request: Request):
 
 
 def _backup(config_path: str) -> str | None:
-    import sqlite3
-
     source = db.db_path(config_path)
     if not os.path.exists(source):
         return None
     backup = f"{source}.backup-{time.strftime('%Y%m%d-%H%M%S-%f')}"
-    src = sqlite3.connect(source)
-    dst = sqlite3.connect(backup)
-    try:
-        src.backup(dst)
-    finally:
-        dst.close()
-        src.close()
-    os.chmod(backup, 0o600)
+    db.backup_db(source, backup)
     for old in sorted(glob.glob(f"{source}.backup-*"))[:-BACKUP_KEEP]:
         try:
             os.remove(old)
@@ -999,9 +1072,24 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
 .help-list p{margin:8px 0}
 .btn-x{border:none;background:none;padding:0 4px;color:var(--dim);font-size:14px;line-height:1}
 .btn-x:hover{color:var(--bad)}
+#admin-gate{position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;background:var(--bg,#111);color:var(--fg,#eee)}
+#admin-gate.open{display:flex}
+#admin-gate .gate-box{width:min(360px,90vw);padding:24px;border:1px solid var(--border,#444);border-radius:10px;background:var(--panel,#1a1a1a);display:flex;flex-direction:column;gap:10px}
+#admin-gate input{padding:8px;font-size:14px}
+#admin-gate .gate-msg{font-size:13px;color:var(--bad,#e55);min-height:16px}
 </style>
 </head>
 <body>
+<div id="admin-gate">
+  <div class="gate-box">
+    <h2 id="admin-gate-title">管理员登录</h2>
+    <div id="admin-gate-desc" class="dim"></div>
+    <input id="admin-gate-pass" type="password" autocomplete="current-password" placeholder="密码">
+    <input id="admin-gate-pass2" type="password" autocomplete="new-password" placeholder="再次输入密码" hidden>
+    <button id="admin-gate-submit" type="button" class="primary">登录</button>
+    <div id="admin-gate-msg" class="gate-msg"></div>
+  </div>
+</div>
 <header>
   <h1>flexgate 配置 <span class="version">v{{FLEXGATE_VERSION}}</span></h1>
   <span id="status"></span>
@@ -1214,16 +1302,56 @@ function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g,
 function mask(k){ k = String(k || ''); return k.length > 8 ? k.slice(0,4) + '…' + k.slice(-4) : (k ? '••…' : '（空）'); }
 function lines(sel){ return $(sel).value.split('\\n').map(s => s.trim()).filter(Boolean); }
 
+function adminToken(){ return sessionStorage.getItem('flexgate_admin_token') || ''; }
 async function api(path, body){
+  const headers = {};
+  const token = adminToken();
+  if (token) headers['authorization'] = 'Bearer ' + token;
   const opt = body === undefined ? {} :
     {method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body)};
+  if (body === undefined) opt.headers = headers;
+  else Object.assign(opt.headers, headers);
   try {
     const res = await fetch(path, opt);
+    if (res.status === 401 && !path.startsWith('/config/api/auth/')){
+      showAdminGate();
+    }
     return await res.json();
   } catch (e) {
     return {ok:false, error:String(e)};
   }
 }
+let adminGateMode = 'login';
+function showAdminGate(){
+  const gate = $('#admin-gate');
+  gate.classList.add('open');
+  $('#admin-gate-title').textContent = adminGateMode === 'setup' ? '首次使用：设置管理员密码' : '管理员登录';
+  $('#admin-gate-desc').textContent = adminGateMode === 'setup'
+    ? '配置此密码后，访问配置界面需要先用它登录。' : '请输入管理员密码以访问配置界面。';
+  $('#admin-gate-pass2').hidden = adminGateMode !== 'setup';
+  $('#admin-gate-submit').textContent = adminGateMode === 'setup' ? '设置密码并进入' : '登录';
+  $('#admin-gate-msg').textContent = '';
+  $('#admin-gate-pass').value = '';
+  $('#admin-gate-pass2').value = '';
+  $('#admin-gate-pass').focus();
+}
+async function submitAdminGate(){
+  const pw = $('#admin-gate-pass').value;
+  const msg = $('#admin-gate-msg');
+  if (!pw){ msg.textContent = '请输入密码'; return; }
+  if (adminGateMode === 'setup' && pw !== $('#admin-gate-pass2').value){
+    msg.textContent = '两次输入不一致'; return;
+  }
+  const path = adminGateMode === 'setup' ? '/config/api/auth/setup' : '/config/api/auth/login';
+  const r = await api(path, {password: pw});
+  if (!r.ok){ msg.textContent = r.error || '失败'; return; }
+  sessionStorage.setItem('flexgate_admin_token', r.token);
+  $('#admin-gate').classList.remove('open');
+  await loadPage();
+}
+$('#admin-gate-submit').onclick = submitAdminGate;
+$('#admin-gate-pass').addEventListener('keydown', e => { if (e.key === 'Enter') submitAdminGate(); });
+$('#admin-gate-pass2').addEventListener('keydown', e => { if (e.key === 'Enter') submitAdminGate(); });
 function showStatus(msg, isErr){
   const el = $('#status'); el.textContent = msg; el.className = isErr ? 'err' : '';
 }
@@ -2658,13 +2786,24 @@ $('#ck-name').addEventListener('keydown', (e) => {
 });
 
 /* ---------- boot ---------- */
-(async function boot(){
+async function loadPage(){
   showStatus('加载中…');
   await loadProfiles();
   $('#profile-select').dataset.active = $('#profile-select').value;
   const data = await reload();
   if (!data) return;
   showStatus(data.has_draft ? '已载入未应用的草稿' : '');
+}
+(async function boot(){
+  localStorage.removeItem('flexgate_admin_token');
+  const r = await api('/config/api/auth/status');
+  if (r.ok && !r.authed){
+    adminGateMode = r.configured ? 'login' : 'setup';
+    showAdminGate();
+    return;
+  }
+  if (!r.ok){ showStatus('加载失败：' + (r.error || ''), true); return; }
+  await loadPage();
 })();
 </script>
 </body>

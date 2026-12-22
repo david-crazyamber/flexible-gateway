@@ -16,6 +16,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 
 DB_NAME = "flexgate.db"
 KEY_NAME = "flexgate.key"
@@ -155,24 +156,27 @@ def decrypt_blob(token: str, key: bytes) -> bytes:
         raise ValueError("cannot decrypt database value (wrong master key?)") from exc
 
 
-def connect(config_path: str) -> sqlite3.Connection:
-    path = db_path(config_path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+def _open_file(path: str) -> sqlite3.Connection:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     conn = sqlite3.connect(path, timeout=30, check_same_thread=False)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=30000")
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
-    if cols and "profile" not in cols:
-        conn.execute(
-            "ALTER TABLE events ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'"
-        )
-    if cols and "client_key" not in cols:
-        conn.execute(
-            "ALTER TABLE events ADD COLUMN client_key TEXT NOT NULL DEFAULT ''"
-        )
-    conn.executescript(_SCHEMA)
-    conn.execute("DROP INDEX IF EXISTS idx_events_pattern_ts")
-    conn.commit()
+    try:
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(events)").fetchall()]
+        if cols and "profile" not in cols:
+            conn.execute(
+                "ALTER TABLE events ADD COLUMN profile TEXT NOT NULL DEFAULT 'default'"
+            )
+        if cols and "client_key" not in cols:
+            conn.execute(
+                "ALTER TABLE events ADD COLUMN client_key TEXT NOT NULL DEFAULT ''"
+            )
+        conn.executescript(_SCHEMA)
+        conn.execute("DROP INDEX IF EXISTS idx_events_pattern_ts")
+        conn.commit()
+    except BaseException:
+        conn.close()
+        raise
     for suffix in ("", "-wal", "-shm"):
         p = path + suffix
         if os.path.exists(p):
@@ -183,11 +187,51 @@ def connect(config_path: str) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def file_connection(path: str):
+    """Open an arbitrary SQLite file; always closed on exit."""
+    conn = _open_file(path)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def plain_connection(path: str):
+    """Open an existing SQLite file as-is (no WAL/schema changes); always closed."""
+    conn = sqlite3.connect(path, timeout=30)
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def connection(config_path: str):
+    """Open flexgate.db beside ``config_path``; always closed on exit."""
+    with file_connection(db_path(config_path)) as conn:
+        yield conn
+
+
+def backup_db(source: str, dest: str) -> None:
+    """Copy a live SQLite database via the backup API."""
+    src = sqlite3.connect(source)
+    try:
+        dst = sqlite3.connect(dest)
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+    os.chmod(dest, 0o600)
+
+
 def load_raw(config_path: str, profile: str | None = None, *, create: bool = False) -> dict | None:
     base, inferred = split_config_path(config_path)
     name = profile or inferred
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         row = conn.execute(
             "SELECT blob FROM profiles WHERE name = ?", (name,)
         ).fetchone()
@@ -197,8 +241,6 @@ def load_raw(config_path: str, profile: str | None = None, *, create: bool = Fal
             if not isinstance(raw, dict):
                 raise ValueError(f"profile '{name}' is not a configuration mapping")
             return raw
-    finally:
-        conn.close()
     legacy = _legacy_path(base, name)
     if legacy and os.path.exists(legacy):
         import yaml
@@ -245,42 +287,33 @@ def save_raw(base: str, raw: dict, profile: str | None = None) -> str:
     key = master_key(base)
     payload = json.dumps(raw, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     blob = encrypt_blob(payload, key)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         conn.execute(
             "INSERT INTO profiles(name, blob, updated_at) VALUES (?, ?, ?) "
             "ON CONFLICT(name) DO UPDATE SET blob=excluded.blob, updated_at=excluded.updated_at",
             (name, blob, time.time_ns()),
         )
         conn.commit()
-    finally:
-        conn.close()
     return profile_virtual_path(base, name)
 
 
 def delete_profile(base: str, name: str) -> None:
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         conn.execute("DELETE FROM profiles WHERE name = ?", (name,))
         conn.execute("DELETE FROM prefs WHERE profile = ?", (name,))
         conn.execute("DELETE FROM drafts WHERE profile = ?", (name,))
         conn.commit()
-    finally:
-        conn.close()
 
 
 def profile_names(base: str) -> list[str]:
     _import_legacy_profiles(base)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         return sorted(
             r[0]
             for r in conn.execute(
                 "SELECT name FROM profiles WHERE name != 'default'"
             ).fetchall()
         )
-    finally:
-        conn.close()
 
 
 def profile_virtual_path(base: str, name: str) -> str:
@@ -307,18 +340,14 @@ def _import_legacy_profiles(base: str) -> None:
 
 def get_meta(config_path: str, key: str) -> str | None:
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row[0] if row else None
-    finally:
-        conn.close()
 
 
 def set_meta(config_path: str, key: str, value: str | None) -> None:
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         if value is None:
             conn.execute("DELETE FROM meta WHERE key = ?", (key,))
         else:
@@ -328,66 +357,51 @@ def set_meta(config_path: str, key: str, value: str | None) -> None:
                 (key, value),
             )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def get_pref(config_path: str, profile: str, key: str, default=None):
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         row = conn.execute(
             "SELECT value FROM prefs WHERE profile = ? AND key = ?", (profile, key)
         ).fetchone()
         return json.loads(row[0]) if row else default
-    finally:
-        conn.close()
 
 
 def set_pref(config_path: str, profile: str, key: str, value) -> None:
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         conn.execute(
             "INSERT INTO prefs(profile, key, value) VALUES (?, ?, ?) "
             "ON CONFLICT(profile, key) DO UPDATE SET value=excluded.value",
             (profile, key, json.dumps(value, ensure_ascii=False)),
         )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def get_draft(config_path: str, profile: str, scope: str):
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         row = conn.execute(
             "SELECT value FROM drafts WHERE profile = ? AND scope = ?", (profile, scope)
         ).fetchone()
         return json.loads(row[0]) if row else None
-    finally:
-        conn.close()
 
 
 def set_draft(config_path: str, profile: str, scope: str, value) -> None:
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         conn.execute(
             "INSERT INTO drafts(profile, scope, value) VALUES (?, ?, ?) "
             "ON CONFLICT(profile, scope) DO UPDATE SET value=excluded.value",
             (profile, scope, json.dumps(value, ensure_ascii=False)),
         )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def delete_draft(config_path: str, profile: str, scope: str) -> None:
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         if scope == "all":
             conn.execute("DELETE FROM drafts WHERE profile = ?", (profile,))
         else:
@@ -395,26 +409,20 @@ def delete_draft(config_path: str, profile: str, scope: str) -> None:
                 "DELETE FROM drafts WHERE profile = ? AND scope = ?", (profile, scope)
             )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def get_kv(config_path: str, namespace: str, key: str, default=None):
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         row = conn.execute(
             "SELECT value FROM kv WHERE namespace = ? AND key = ?", (namespace, key)
         ).fetchone()
         return json.loads(row[0]) if row else default
-    finally:
-        conn.close()
 
 
 def set_kv(config_path: str, namespace: str, key: str, value) -> None:
     base, _ = split_config_path(config_path)
-    conn = connect(base)
-    try:
+    with connection(base) as conn:
         if value is None:
             conn.execute(
                 "DELETE FROM kv WHERE namespace = ? AND key = ?", (namespace, key)
@@ -426,8 +434,6 @@ def set_kv(config_path: str, namespace: str, key: str, value) -> None:
                 (namespace, key, json.dumps(value, ensure_ascii=False)),
             )
         conn.commit()
-    finally:
-        conn.close()
 
 
 def db_mtime(config_path: str) -> float | None:

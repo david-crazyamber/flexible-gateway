@@ -156,6 +156,19 @@ class StrategyOrderTests(unittest.TestCase):
             first.append(p.candidates[0].provider.name)
         self.assertEqual(sorted(first), ["a", "b", "c"])
 
+    def test_round_robin_hits_every_target_despite_ranking(self):
+        sched, plan, route, targets = self._setup()
+        route.strategy = "round_robin"
+        first = []
+        for i in range(3):
+            p = SimpleNamespace(
+                candidates=[plan.candidates[(j + i) % 3] for j in range(3)],
+                reason="", is_new_prefix=False,
+            )
+            _apply_pool_strategy(sched, None, p, route, targets)
+            first.append(p.candidates[0].provider.name)
+        self.assertEqual(sorted(first), ["a", "b", "c"])
+
     def test_strategy_never_promotes_cooling_candidate(self):
         sched, plan, route, targets = self._setup()
         sched.available["c"] = False
@@ -227,8 +240,10 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.path = _write_config(self.dir.name)
         self.app = create_app(load_config(self.path), config_path=self.path)
+        self.app.state.admin_tokens.add("test-token")
         self.client = httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver"
+            transport=httpx.ASGITransport(app=self.app), base_url="http://testserver",
+            headers={"authorization": "Bearer test-token"},
         )
 
     async def asyncTearDown(self):

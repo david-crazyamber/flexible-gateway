@@ -17,6 +17,11 @@ from starlette.routing import Route
 
 from flexgate.config import ClientKey, GatewayConfig, get_default_config_path, load_config
 from flexgate.config_ui import (
+    admin_authorized,
+    admin_login,
+    admin_logout,
+    admin_setup,
+    admin_status,
     client_keys_list,
     client_keys_save,
     config_load,
@@ -364,30 +369,44 @@ def create_app(
 
         return endpoint
 
+    def _admin_guarded(handler):
+        async def endpoint(request: Request):
+            if not admin_authorized(request):
+                return JSONResponse(
+                    {"ok": False, "error": "admin login required"}, status_code=401
+                )
+            return await handler(request)
+
+        return endpoint
+
     routes = [
         Route("/v1/messages", messages, methods=["POST"]),
         Route("/v1/responses", responses, methods=["POST"]),
         Route("/v1/images/generations", _authed_images(images_generate), methods=["POST"]),
         Route("/v1/images/edits", _authed_images(images_edits), methods=["POST"]),
-        # Config management UI (localhost only, same port as the gateway).
+        # Config management UI (admin password protected, same port as the gateway).
         Route("/config", config_page, methods=["GET"]),
-        Route("/config/api/load", config_load, methods=["GET"]),
-        Route("/config/api/provider/test", provider_test, methods=["POST"]),
-        Route("/config/api/provider/models", provider_models, methods=["POST"]),
-        Route("/config/api/draft", draft_save, methods=["POST"]),
-        Route("/config/api/apply", draft_apply, methods=["POST"]),
-        Route("/config/api/discard", draft_discard, methods=["POST"]),
-        Route("/config/api/ui", ui_save, methods=["POST"]),
-        Route("/config/api/stats", stats_snapshot, methods=["GET"]),
-        Route("/config/api/stats/clear", stats_clear, methods=["POST"]),
-        Route("/config/api/client-keys", client_keys_list, methods=["GET"]),
-        Route("/config/api/client-keys", client_keys_save, methods=["POST"]),
-        Route("/config/api/profiles", profiles_list, methods=["GET"]),
-        Route("/config/api/profiles/switch", profiles_switch, methods=["POST"]),
-        Route("/config/api/profiles/new", profiles_new, methods=["POST"]),
-        Route("/config/api/profiles/delete", profiles_delete, methods=["POST"]),
-        Route("/config/api/profiles/export", profiles_export, methods=["POST"]),
-        Route("/config/api/profiles/import", profiles_import, methods=["POST"]),
+        Route("/config/api/auth/status", admin_status, methods=["GET"]),
+        Route("/config/api/auth/setup", admin_setup, methods=["POST"]),
+        Route("/config/api/auth/login", admin_login, methods=["POST"]),
+        Route("/config/api/auth/logout", admin_logout, methods=["POST"]),
+        Route("/config/api/load", _admin_guarded(config_load), methods=["GET"]),
+        Route("/config/api/provider/test", _admin_guarded(provider_test), methods=["POST"]),
+        Route("/config/api/provider/models", _admin_guarded(provider_models), methods=["POST"]),
+        Route("/config/api/draft", _admin_guarded(draft_save), methods=["POST"]),
+        Route("/config/api/apply", _admin_guarded(draft_apply), methods=["POST"]),
+        Route("/config/api/discard", _admin_guarded(draft_discard), methods=["POST"]),
+        Route("/config/api/ui", _admin_guarded(ui_save), methods=["POST"]),
+        Route("/config/api/stats", _admin_guarded(stats_snapshot), methods=["GET"]),
+        Route("/config/api/stats/clear", _admin_guarded(stats_clear), methods=["POST"]),
+        Route("/config/api/client-keys", _admin_guarded(client_keys_list), methods=["GET"]),
+        Route("/config/api/client-keys", _admin_guarded(client_keys_save), methods=["POST"]),
+        Route("/config/api/profiles", _admin_guarded(profiles_list), methods=["GET"]),
+        Route("/config/api/profiles/switch", _admin_guarded(profiles_switch), methods=["POST"]),
+        Route("/config/api/profiles/new", _admin_guarded(profiles_new), methods=["POST"]),
+        Route("/config/api/profiles/delete", _admin_guarded(profiles_delete), methods=["POST"]),
+        Route("/config/api/profiles/export", _admin_guarded(profiles_export), methods=["POST"]),
+        Route("/config/api/profiles/import", _admin_guarded(profiles_import), methods=["POST"]),
         # Catch-all last: structured, reasoned errors for anything unsupported.
         Route(
             "/{path:path}",
@@ -412,8 +431,6 @@ def create_app(
             yield
         finally:
             watcher.cancel()
-            if stats is not None:
-                stats.close()
         await close_upstream_proxy_clients()
         await client.aclose()
 
@@ -421,6 +438,7 @@ def create_app(
     app.state.config = config
     app.state.scheduler = scheduler
     app.state.stats = stats
+    app.state.admin_tokens = set()
     app.state.base_config_path = base_config_path or config_path
     app.state.config_path = config_path
     app.state.profile = profile
