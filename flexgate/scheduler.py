@@ -360,6 +360,7 @@ class PoolDispatchPlan:
 @dataclass
 class UsageObservation:
     input_tokens: int = 0
+    output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_creation_tokens: int = 0
     seen: bool = False
@@ -419,6 +420,10 @@ class StreamUsageSniffer:
         inp = usage.get("input_tokens")
         if isinstance(inp, (int, float)):
             self.obs.input_tokens = max(self.obs.input_tokens, int(inp))
+            self.obs.seen = True
+        out = usage.get("output_tokens")
+        if isinstance(out, (int, float)):
+            self.obs.output_tokens = max(self.obs.output_tokens, int(out))
             self.obs.seen = True
         cr = usage.get("cache_read_input_tokens")
         if isinstance(cr, (int, float)):

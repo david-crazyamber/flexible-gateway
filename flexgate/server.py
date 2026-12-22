@@ -23,11 +23,14 @@ from flexgate.config_ui import (
     draft_save,
     provider_models,
     provider_test,
+    stats_clear,
+    stats_snapshot,
     ui_save,
 )
 from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_pool_request, handle_request
+from flexgate.stats import load_stats
 from flexgate.responses import (
     TranslationError,
     responses_request_to_anthropic,
@@ -50,6 +53,11 @@ def _error_json(error_type: str, message: str, status: int) -> JSONResponse:
         {"type": "error", "error": {"type": error_type, "message": message}},
         status_code=status,
     )
+
+
+def _make_record(request: Request):
+    stats = getattr(request.app.state, "stats", None)
+    return stats.record if stats is not None else None
 
 
 async def messages(request: Request) -> JSONResponse:
@@ -82,6 +90,7 @@ async def messages(request: Request) -> JSONResponse:
         assert scheduler is not None
         resp = await handle_pool_request(
             client, body_json, incoming_headers, targets, route, scheduler, request=request,
+            record=_make_record(request),
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         logger.info(
@@ -95,7 +104,7 @@ async def messages(request: Request) -> JSONResponse:
 
     resp = await handle_request(
         client, body_bytes, body_json, incoming_headers, provider, model_override, route,
-        scheduler=scheduler, request=request,
+        scheduler=scheduler, request=request, record=_make_record(request),
     )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -156,6 +165,7 @@ async def responses(request: Request) -> JSONResponse:
         assert scheduler is not None
         upstream = await handle_pool_request(
             client, anthropic_body, incoming_headers, targets, route, scheduler, request=request,
+            record=_make_record(request),
         )
         resp = translate_response(upstream, ctx)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -168,7 +178,7 @@ async def responses(request: Request) -> JSONResponse:
     if native:
         resp = await handle_request(
             client, body_bytes, body_json, incoming_headers, provider, model_override, route,
-            scheduler=scheduler, request=request,
+            scheduler=scheduler, request=request, record=_make_record(request),
         )
     else:
         try:
@@ -177,7 +187,7 @@ async def responses(request: Request) -> JSONResponse:
             return error_json(str(exc), 400, "invalid_request_error", "invalid_request")
         upstream = await handle_request(
             client, b"", anthropic_body, incoming_headers, provider, model_override, route,
-            scheduler=scheduler, request=request,
+            scheduler=scheduler, request=request, record=_make_record(request),
         )
         resp = translate_response(upstream, ctx)
 
@@ -245,6 +255,7 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
         timeout=httpx.Timeout(connect=10, read=3600, write=10, pool=10),
     )
     scheduler = QuotaScheduler()
+    stats = load_stats(config_path) if config_path else None
 
     routes = [
         Route("/v1/messages", messages, methods=["POST"]),
@@ -260,6 +271,8 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
         Route("/config/api/apply", draft_apply, methods=["POST"]),
         Route("/config/api/discard", draft_discard, methods=["POST"]),
         Route("/config/api/ui", ui_save, methods=["POST"]),
+        Route("/config/api/stats", stats_snapshot, methods=["GET"]),
+        Route("/config/api/stats/clear", stats_clear, methods=["POST"]),
         # Catch-all last: structured, reasoned errors for anything unsupported.
         Route(
             "/{path:path}",
@@ -285,10 +298,14 @@ def create_app(config: GatewayConfig, config_path: str | None = None) -> Starlet
             yield
         finally:
             watcher.cancel()
+            if stats is not None:
+                stats.close()
         await close_upstream_proxy_clients()
         await client.aclose()
 
     app = Starlette(routes=routes, lifespan=lifespan)
+    app.state.config = config
     app.state.scheduler = scheduler
+    app.state.stats = stats
     app.state.config_path = config_path
     return app

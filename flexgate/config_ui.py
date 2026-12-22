@@ -449,6 +449,27 @@ async def ui_save(request: Request):
     return JSONResponse({"ok": True, "ui": ui})
 
 
+async def stats_snapshot(request: Request):
+    stats = getattr(request.app.state, "stats", None)
+    if stats is None:
+        return JSONResponse({"ok": True, "routes": {}})
+    config = getattr(request.app.state, "config", None)
+    patterns = [r.pattern.pattern for r in getattr(config, "routes", [])]
+    return JSONResponse({"ok": True, "routes": stats.snapshot(patterns)})
+
+
+async def stats_clear(request: Request):
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    stats = getattr(request.app.state, "stats", None)
+    if stats is not None:
+        stats.clear()
+    return JSONResponse({"ok": True})
+
+
 def _unlink(path: str) -> None:
     try:
         os.remove(path)
@@ -595,6 +616,10 @@ align-items:center;flex-wrap:wrap;background:var(--card);border:1px solid var(--
 border-radius:8px;padding:4px 8px;font-size:12px}
 .cv-group{display:flex;align-items:center;gap:6px}
 .cv-group + .cv-group{padding-left:10px;border-left:1px solid var(--line)}
+.cv-group.grp-test,.cv-group.grp-stats,.cv-group.grp-help{padding:3px 8px;border-radius:8px}
+.cv-group.grp-test{background:rgba(37,99,235,.08);border:1px solid rgba(37,99,235,.28)}
+.cv-group.grp-stats{background:rgba(217,119,6,.12);border:1px solid rgba(217,119,6,.32)}
+.cv-group.grp-help{background:var(--chip);border:1px solid var(--line);margin-left:0;flex:1;justify-content:flex-end;min-width:0}
 .cv-float{position:absolute;top:50px;right:8px;z-index:3;display:flex;gap:6px;align-items:center}
 .cv-float button{font-size:11px;padding:3px 7px;background:var(--card);
 box-shadow:0 2px 6px rgba(0,0,0,.12)}
@@ -603,7 +628,7 @@ background:var(--card);border:1px solid var(--line);border-radius:8px;
 box-shadow:0 2px 6px rgba(0,0,0,.12)}
 #z-slider{width:78px;margin:0;accent-color:var(--accent);cursor:pointer}
 #z-val{font-size:11px;min-width:34px;text-align:right}
-#cv-hint{margin-left:auto;flex:1 1 220px;min-width:0;text-align:right;color:var(--dim);font-size:11px}
+#cv-hint{margin-left:8px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim);font-size:11px}
 #world{position:absolute;left:0;top:0;width:0;height:0;transform-origin:0 0}
 #edges{position:absolute;left:0;top:0;width:1px;height:1px;overflow:visible;z-index:1;pointer-events:none}
 #edges .edge{fill:none;stroke:var(--accent);stroke-width:2;opacity:.75}
@@ -621,13 +646,35 @@ box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:grab;user-select:none}
 .node-head{display:flex;align-items:center;gap:6px;margin-bottom:6px}
 .node-head b{font-size:12px;color:var(--dim);font-weight:600}
 .node-head .spacer{flex:1}
+.route-tok{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
+.nstat-row{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11px}
+.route-tok-label{color:var(--dim)}
+#stats-dialog{width:min(620px,94vw)}
+.stats-tabs{display:flex;gap:6px;margin-bottom:10px}
+.stats-tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+#stats-body{max-height:60vh;overflow:auto;font-size:12px}
+.stats-block{margin-bottom:14px}
+.stats-pat{font-weight:600;margin-bottom:4px}
+.stat-chart{display:flex;gap:4px;margin-top:6px}
+.stat-yaxis{display:flex;flex-direction:column;justify-content:space-between;height:110px;font-size:9px;color:var(--dim);flex:none;text-align:right}
+.stat-plot{flex:1;display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--line)}
+.stat-col{flex:1;min-width:32px;display:flex;flex-direction:column}
+.stat-bars{height:110px;display:flex;align-items:flex-end;justify-content:center;gap:1px}
+.stat-vbar{width:8px;border-radius:2px 2px 0 0;display:block}
+.stat-xlabel{font-size:9px;color:var(--dim);text-align:center;padding:2px 0;white-space:nowrap}
+.stat-legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px;font-size:11px;color:var(--dim)}
+.stat-swatch{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
+.stat-tip{position:fixed;z-index:1000;background:var(--fg);color:var(--bg);padding:8px 12px;border-radius:6px;pointer-events:none;font-size:11px;line-height:1.7}
+.stat-tip .stat-tip-date{color:var(--dim);margin-bottom:2px}
+.stat-tip table{border-collapse:collapse}
+.stat-tip td{padding:1px 10px 1px 0;white-space:nowrap}
+.stat-tip td:first-child{opacity:.6}
 .port{width:14px;height:14px;border-radius:50%;background:var(--accent);border:2px solid var(--card);
 position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair}
 .port:hover{box-shadow:0 0 0 4px var(--chip)}
 .npattern{width:100%;font-family:ui-monospace,Menlo,monospace;font-size:13px;padding:4px 6px}
 .nstrategy-row{display:flex;gap:6px;align-items:center;margin-top:6px}
 .nstrategy{flex:1;min-width:0;font-size:12px;padding:4px 6px}
-.cv-group.help{margin-left:8px}
 .help-btn{padding:3px 8px;font-size:12px;border-radius:8px}
 .color-row{display:flex;align-items:center;gap:10px;margin-top:6px}
 .color-row input[type=color]{width:48px;height:30px;padding:2px}
@@ -674,14 +721,17 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
         <div class="cv-group">
           <button id="add-route" type="button">＋ 添加路由</button>
         </div>
-        <div class="cv-group">
+        <div class="cv-group grp-test">
           <button id="global-test" type="button">测试所有路由</button>
           <button id="apply-routes" type="button" class="primary" disabled>应用路由</button>
         </div>
-        <div class="cv-group help">
-          <button class="help-btn" type="button" data-act="strategy-help" title="路由策略帮助">路由策略帮助</button>
+        <div class="cv-group grp-stats">
+          <button id="global-stats" type="button">统计</button>
         </div>
-        <span id="cv-hint">左侧拖模型到画布；拖路由带模型（Shift 只拖路由）；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序</span>
+        <div class="cv-group grp-help">
+          <button class="help-btn" type="button" data-act="strategy-help" title="路由策略帮助">路由策略帮助</button>
+          <span id="cv-hint">左侧拖模型到画布；拖路由带模型（Shift 只拖路由）；平移空白处、滚轮缩放；点线断开；卡片 ↑↓ 调整顺序</span>
+        </div>
       </div>
       <div class="cv-float">
         <label class="z-slider" title="缩放（50%–200%）">
@@ -746,6 +796,24 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
   </div>
 </dialog>
 
+<dialog id="stats-dialog">
+  <h3 id="stats-title">统计</h3>
+  <div class="stats-tabs" id="stats-tabs"></div>
+  <div id="stats-body"></div>
+  <div id="stats-tip" class="stat-tip" hidden>
+    <div class="stat-tip-date" id="stats-tip-date"></div>
+    <table>
+      <tr><td>模型</td><td id="stats-tip-model"></td></tr>
+      <tr><td>调用次数</td><td id="stats-tip-count"></td></tr>
+      <tr><td>tokens</td><td id="stats-tip-tokens"></td></tr>
+    </table>
+  </div>
+  <div class="frow">
+    <button id="stats-clear" type="button" class="dlg-danger">清空统计数据</button>
+    <button id="stats-close" type="button" class="primary">关闭</button>
+  </div>
+</dialog>
+
 <dialog id="app-dialog">
   <h3 id="app-dialog-title">提示</h3>
   <div id="app-dialog-msg"></div>
@@ -777,7 +845,7 @@ const state = {raw: null, providers: [], graph: {routes: [], models: []},
   view: {pan: {x: 40, y: 20}, zoom: 1}, linkingRouteId: null, results: {}, testing: new Set(),
   testingModels: new Set(), epResults: {}, epTesting: new Set(), routeTesting: new Set(),
   autoLaid: true, dirtyProviders: false, dirtyRoutes: false,
-  pendingProviders: false, pendingRoutes: false, globalTesting: false};
+  pendingProviders: false, pendingRoutes: false, globalTesting: false, stats: {}, statsMode: null};
 let idSeq = 0;
 function nextId(prefix){ return prefix + (++idSeq); }
 
@@ -1047,6 +1115,11 @@ function renderRoutes(){
       <div class="nstrategy-row">
         <select class="nstrategy" data-id="${r.id}">${strategyOptions(r.strategy)}</select>
       </div>
+      <div class="nstat-row">
+        <button class="tiny" data-act="route-stats" data-id="${r.id}">统计</button>
+        <span class="route-tok-label">已使用 token</span>
+        <span class="route-tok" title="今日 token 总数">${routeTodayTokens(r.pattern)}</span>
+      </div>
       <div class="port" data-port="${r.id}" title="拖到模型卡片连线（或点击后再点模型卡片）"></div>
     </div>`).join('');
   const modelHtml = state.graph.models.map(m => {
@@ -1082,6 +1155,80 @@ function renderRoutes(){
 }
 function renderAll(){ renderRoutes(); }
 
+/* ---------- route stats ---------- */
+function fmtTokens(n){
+  n = Number(n) || 0;
+  if (n >= 1e6) return (n/1e6).toFixed(1).replace(/\\.0$/, '') + 'M';
+  if (n >= 1e3) return (n/1e3).toFixed(1).replace(/\\.0$/, '') + 'k';
+  return String(n);
+}
+function routeStatsOf(pattern){ return (pattern && state.stats[pattern]) || null; }
+function routeTodayTokens(pattern){
+  const s = routeStatsOf(pattern);
+  return s ? fmtTokens(s.today.input_tokens + s.today.output_tokens) : '0';
+}
+function statsPeriods(){ return state.statsMode && state.statsMode.pattern !== null ? ['today', 'week'] : ['today', 'week', 'month']; }
+function statsPeriodLabel(p){ return ({today:'当天', week:'本周', month:'当月'})[p]; }
+const STATS_COLORS = ['#2563eb','#0f9d58','#d97706','#9333ea','#dc2626','#0891b2','#65a30d','#db2777'];
+function statsChart(d){
+  const models = (d.models || []).map(m => m.model);
+  const color = {};
+  models.forEach((m, i) => { color[m] = STATS_COLORS[i % STATS_COLORS.length]; });
+  const days = d.days || [];
+  let maxRaw = 0;
+  days.forEach(x => (x.models || []).forEach(m => { maxRaw = Math.max(maxRaw, m.input_tokens + m.output_tokens); }));
+  const scaleMax = maxRaw || 1;
+  const legend = models.map(m => `<span class="stat-legend-item"><span class="stat-swatch" style="background:${color[m]}"></span>${esc(m)}</span>`).join('');
+  const cols = days.map(x => {
+    const bars = (x.models || []).map(m => {
+      const tok = m.input_tokens + m.output_tokens;
+      const h = tok > 0 ? Math.max(2, Math.round(tok * 100 / scaleMax)) : 0;
+      return `<span class="stat-vbar" style="height:${h}%;background:${color[m.model]}" ` +
+        `data-date="${x.day}" data-model="${esc(m.model)}" data-count="${m.requests}" ` +
+        `data-tokens="${fmtTokens(tok)}（in ${fmtTokens(m.input_tokens)} / out ${fmtTokens(m.output_tokens)}）"></span>`;
+    }).join('');
+    return `<div class="stat-col"><div class="stat-bars">${bars}</div><div class="stat-xlabel">${x.day.slice(5)}</div></div>`;
+  }).join('');
+  return `<div class="stat-chart"><div class="stat-yaxis"><span>${fmtTokens(maxRaw)}</span><span>0</span></div><div class="stat-plot">${cols}</div></div>` +
+    (legend ? `<div class="stat-legend">${legend}</div>` : '');
+}
+function renderStatsDialog(){
+  const mode = state.statsMode;
+  if (!mode) return;
+  $('#stats-tabs').innerHTML = statsPeriods().map(p =>
+    `<button type="button" class="${p === mode.period ? 'active' : ''}" data-act="stats-period" data-period="${p}">${statsPeriodLabel(p)}</button>`
+  ).join('');
+  $('#stats-clear').hidden = mode.pattern !== null;
+  const patterns = mode.pattern !== null ? [mode.pattern] : Object.keys(state.stats);
+  const html = patterns.map(pat => {
+    const s = state.stats[pat];
+    const d = s && s[mode.period];
+    if (!d) return '';
+    return `<div class="stats-block"><div class="stats-pat">${esc(pat)} <span class="dim">· ${d.requests} 次 · ${fmtTokens(d.input_tokens + d.output_tokens)} tokens（in ${fmtTokens(d.input_tokens)} / out ${fmtTokens(d.output_tokens)}）</span></div>${statsChart(d)}</div>`;
+  }).join('');
+  $('#stats-body').innerHTML = html || '<div class="dim">暂无统计数据</div>';
+  $('#stats-tip').hidden = true;
+}
+function openStats(pattern){
+  state.statsMode = {pattern: pattern === undefined ? null : pattern, period: 'today'};
+  $('#stats-title').textContent = state.statsMode.pattern !== null ? '路由统计：' + state.statsMode.pattern : '全部路由统计';
+  renderStatsDialog();
+  $('#stats-dialog').showModal();
+}
+async function loadStats(){
+  const r = await api('/config/api/stats');
+  state.stats = (r && r.ok && r.routes) || {};
+}
+async function clearStats(){
+  if (!(await uiConfirm('清空全部路由的统计数据？（不可恢复）', {title:'清空统计', okText:'清空', danger:true}))) return;
+  const r = await api('/config/api/stats/clear', {});
+  if (!r.ok){ showStatus('清空统计失败：' + (r.error || '未知错误'), true); return; }
+  await loadStats();
+  renderRoutes();
+  if ($('#stats-dialog').open) renderStatsDialog();
+  showStatus('统计已清空');
+}
+
 /* ---------- events ---------- */
 document.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
@@ -1098,6 +1245,8 @@ document.addEventListener('click', e => {
   else if (act === 'del-model') delModel(b.dataset.id);
   else if (act === 'test-endpoint') testEndpoint(b.dataset.id);
   else if (act === 'test-route') testRoute(b.dataset.id);
+  else if (act === 'route-stats'){ const r = state.graph.routes.find(x => x.id === b.dataset.id); openStats(r ? r.pattern : ''); }
+  else if (act === 'stats-period'){ state.statsMode.period = b.dataset.period; renderStatsDialog(); }
   else if (act === 'move-up') moveModel(b.dataset.id, -1);
   else if (act === 'move-down') moveModel(b.dataset.id, 1);
   else if (act === 'strategy-help'){
@@ -1866,6 +2015,7 @@ async function reload(){
   }
   updateApplyIndicators();
   applyUi(data.ui);
+  await loadStats();
   normalize(); renderAll();
   return data;
 }
@@ -1892,6 +2042,22 @@ async function applyRoutes(){
 }
 $('#apply-providers').onclick = applyProviders;
 $('#apply-routes').onclick = applyRoutes;
+$('#global-stats').onclick = () => openStats();
+$('#stats-clear').onclick = clearStats;
+$('#stats-close').onclick = () => { $('#stats-tip').hidden = true; $('#stats-dialog').close(); };
+$('#stats-body').addEventListener('mousemove', e => {
+  const bar = e.target.closest && e.target.closest('.stat-vbar');
+  const tip = $('#stats-tip');
+  if (!bar || !bar.dataset.model){ tip.hidden = true; return; }
+  $('#stats-tip-date').textContent = bar.dataset.date;
+  $('#stats-tip-model').textContent = bar.dataset.model;
+  $('#stats-tip-count').textContent = bar.dataset.count + ' 次';
+  $('#stats-tip-tokens').textContent = bar.dataset.tokens;
+  tip.hidden = false;
+  tip.style.left = Math.max(4, Math.min(e.clientX + 12, window.innerWidth - tip.offsetWidth - 8)) + 'px';
+  tip.style.top = (e.clientY + 14) + 'px';
+});
+$('#stats-body').addEventListener('mouseleave', () => { $('#stats-tip').hidden = true; });
 $('#strategy-help-close').onclick = () => $('#strategy-help').close();
 
 /* ---------- boot ---------- */
