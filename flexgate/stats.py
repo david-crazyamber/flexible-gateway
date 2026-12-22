@@ -1,0 +1,185 @@
+"""Per-route request statistics stored in a small SQLite database.
+
+``config.stats.db`` lives next to ``config.yaml`` (0600). Every served
+request inserts one row (route pattern, UTC day, model actually used, rough
+input/output token counts as reported by the upstream — approximate, may be
+0). Weekly figures are aggregated from the per-day rows on read, so no
+separate weekly table is kept. The in-memory store is reloaded on demand;
+the config UI can clear it (DELETE FROM ...; the file is kept).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+
+logger = logging.getLogger(__name__)
+
+STATS_NAME = "config.stats.db"
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS events (
+  ts INTEGER NOT NULL,
+  day TEXT NOT NULL,
+  pattern TEXT NOT NULL,
+  model TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_events_pattern_ts ON events(pattern, ts);
+"""
+
+
+def stats_path(config_path: str) -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(config_path)), STATS_NAME)
+
+
+def _day_counts(vals) -> dict:
+    n, i, o = vals or (0, 0, 0)
+    return {"requests": n, "input_tokens": i, "output_tokens": o}
+
+
+def _date_range(start: str, end: str) -> list[str]:
+    cur = datetime.strptime(start, "%Y-%m-%d").date()
+    last = datetime.strptime(end, "%Y-%m-%d").date()
+    out = []
+    while cur <= last:
+        out.append(cur.isoformat())
+        cur += timedelta(days=1)
+    return out
+
+
+def _today_labels(now: datetime | None = None) -> tuple[str, str, str, str]:
+    now = now or datetime.now(timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+    _, _, iso_day = now.isocalendar()
+    monday = (now - timedelta(days=iso_day - 1)).strftime("%Y-%m-%d")
+    month_start = now.strftime("%Y-%m-01")
+    return day, monday, month_start, now.strftime("%Y-%m")
+
+
+class StatsStore:
+    """Sync SQLite access; all methods are cheap enough to call inline."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._conn = self._connect()
+
+    def _connect(self) -> sqlite3.Connection:
+        try:
+            conn = self._open()
+        except sqlite3.DatabaseError:
+            # shortcut: corrupt file (not a valid DB) — rebuild an empty store.
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.remove(self.path + suffix)
+                except OSError:
+                    pass
+            conn = self._open()
+        return conn
+
+    def _open(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, check_same_thread=False)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executescript(_SCHEMA)
+        conn.commit()
+        for suffix in ("", "-wal", "-shm"):
+            p = self.path + suffix
+            if os.path.exists(p):
+                os.chmod(p, 0o600)
+        return conn
+
+    def record(self, pattern: str, model: str, input_tokens: int = 0, output_tokens: int = 0) -> None:
+        # Stats must never break request serving.
+        try:
+            day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            self._conn.execute(
+                "INSERT INTO events (ts, day, pattern, model, input_tokens, output_tokens) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (int(time.time()), day, pattern, model, int(input_tokens or 0), int(output_tokens or 0)),
+            )
+            self._conn.commit()
+        except sqlite3.Error:
+            logger.warning("stats record failed", exc_info=True)
+
+    def clear(self) -> None:
+        self._conn.execute("DELETE FROM events")
+        self._conn.commit()
+
+    def _period(self, pattern: str, where: str, params: list, days: list[str] | None = None) -> dict:
+        rows = self._conn.execute(
+            "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
+            f"FROM events WHERE {where} GROUP BY model ORDER BY COUNT(*) DESC",
+            params,
+        ).fetchall()
+        models = [
+            {"model": m, "requests": n, "input_tokens": i, "output_tokens": o}
+            for (m, n, i, o) in rows
+        ]
+        out = {
+            "requests": sum(m["requests"] for m in models),
+            "input_tokens": sum(m["input_tokens"] for m in models),
+            "output_tokens": sum(m["output_tokens"] for m in models),
+            "models": models,
+        }
+        if days is not None:
+            by_day = {
+                (d, m): (n, i, o)
+                for (d, m, n, i, o) in self._conn.execute(
+                    "SELECT day, model, COUNT(*), COALESCE(SUM(input_tokens),0), "
+                    f"COALESCE(SUM(output_tokens),0) FROM events WHERE {where} GROUP BY day, model",
+                    params,
+                ).fetchall()
+            }
+            out["days"] = [
+                {
+                    "day": d,
+                    "models": [
+                        {"model": m["model"], **_day_counts(by_day.get((d, m["model"])))}
+                        for m in models
+                    ],
+                }
+                for d in days
+            ]
+        return out
+
+    def snapshot(self, extra_patterns: list[str] | None = None) -> dict:
+        today, monday, month_start, month = _today_labels()
+        week_days = _date_range(monday, today)
+        month_days = _date_range(month_start, today)
+        observed = [
+            p for (p,) in self._conn.execute(
+                "SELECT p.pattern FROM (SELECT DISTINCT pattern FROM events) p "
+                "JOIN (SELECT pattern, MIN(ts) AS first_ts FROM events GROUP BY pattern) m "
+                "ON m.pattern = p.pattern ORDER BY m.first_ts",
+            ).fetchall()
+        ]
+        patterns = list(extra_patterns or [])
+        patterns += [p for p in observed if p not in patterns]
+        out: dict[str, dict] = {}
+        for pattern in patterns:
+            out[pattern] = {
+                "today": self._period(pattern, "pattern = ? AND day = ?", [pattern, today], [today]),
+                "week": self._period(
+                    pattern, "pattern = ? AND day >= ? AND day <= ?", [pattern, monday, today], week_days
+                ),
+                "month": self._period(
+                    pattern, "pattern = ? AND day LIKE ?", [pattern, f"{month}-%"], month_days
+                ),
+                "all": self._period(pattern, "pattern = ?", [pattern]),
+            }
+        return out
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except sqlite3.Error:
+            pass
+
+
+def load_stats(config_path: str) -> StatsStore:
+    return StatsStore(stats_path(config_path))

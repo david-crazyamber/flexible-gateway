@@ -31,6 +31,8 @@ SUPPORTED_ROUTES = (
     "POST /v1/responses",
     "POST /v1/images/generations",
     "GET /config",
+    "GET /config/api/stats",
+    "POST /config/api/stats/clear",
 )
 
 

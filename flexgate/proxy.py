@@ -231,7 +231,10 @@ async def handle_request(
     route: RouteConfig,
     scheduler: QuotaScheduler | None = None,
     request=None,
+    record=None,
 ) -> JSONResponse | StreamingResponse:
+    """``record`` is an optional ``fn(pattern, model, in_tokens, out_tokens)``
+    called once when the route's request is served (used for usage stats)."""
     if model_override:
         body_json["model"] = model_override
 
@@ -261,6 +264,12 @@ async def handle_request(
         and provider.scheduling is not None
         and provider.scheduling.enabled
     )
+
+    def _record_served(obs: UsageObservation | None) -> None:
+        if record is None:
+            return
+        inp = obs.input_tokens + obs.cache_read_tokens + obs.cache_creation_tokens if obs else 0
+        record(route.pattern.pattern, model, inp, obs.output_tokens if obs else 0)
 
     if use_scheduler:
         assert scheduler is not None
@@ -318,6 +327,7 @@ async def handle_request(
                     if use_scheduler and scheduler is not None and plan is not None:
                         scheduler.mark_inflight_end(provider, ent)
                         scheduler.record_success(provider, plan, idx, obs)
+                    _record_served(obs)
                 return _on_done
 
             resp, retryable = await _stream_proxy(
@@ -326,7 +336,7 @@ async def handle_request(
                 headers,
                 body,
                 provider.name,
-                on_stream_done=_make_stream_done(index, entry) if use_scheduler else None,
+                on_stream_done=_make_stream_done(index, entry) if (use_scheduler or record) else None,
             )
             if not retryable:
                 if not isinstance(resp, StreamingResponse) and use_scheduler and scheduler is not None:
@@ -349,8 +359,10 @@ async def handle_request(
                 if use_scheduler and scheduler is not None:
                     scheduler.mark_inflight_end(provider, entry)
             if not retryable:
-                if use_scheduler and scheduler is not None and plan is not None and resp.status_code == 200:
-                    scheduler.record_success(provider, plan, index, usage_obs)
+                if resp.status_code == 200:
+                    if use_scheduler and scheduler is not None and plan is not None:
+                        scheduler.record_success(provider, plan, index, usage_obs)
+                    _record_served(usage_obs)
                 logger.info(
                     "Provider %s: served by key #%d (%s%s)",
                     provider.name, index + 1, _mask_key(entry.key),
@@ -384,6 +396,7 @@ async def handle_pool_request(
     route: RouteConfig,
     scheduler: QuotaScheduler,
     request=None,
+    record=None,
 ) -> JSONResponse | StreamingResponse:
     """Proxy a request across a multi-target virtual model pool (e.g. ``pro-model``).
 
@@ -482,6 +495,12 @@ async def handle_pool_request(
                 def _on_done(obs: UsageObservation) -> None:
                     scheduler.mark_inflight_end(c.provider, c.entry)
                     scheduler.record_pool_success(sched_cfg, plan, c, obs)
+                    if record is not None:
+                        record(
+                            route.pattern.pattern, c.model,
+                            obs.input_tokens + obs.cache_read_tokens + obs.cache_creation_tokens,
+                            obs.output_tokens,
+                        )
                 return _on_done
 
             resp, retryable = await _stream_proxy(
@@ -507,6 +526,9 @@ async def handle_pool_request(
             if not retryable:
                 if resp.status_code == 200:
                     scheduler.record_pool_success(sched_cfg, plan, cand, usage_obs)
+                    if record is not None:
+                        inp = usage_obs.input_tokens + usage_obs.cache_read_tokens + usage_obs.cache_creation_tokens if usage_obs else 0
+                        record(route.pattern.pattern, cand.model, inp, usage_obs.output_tokens if usage_obs else 0)
                 logger.info(
                     "Pool %s: served by %s (%s)",
                     route.pattern.pattern, cand.label, _mask_key(entry.key),
