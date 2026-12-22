@@ -165,24 +165,37 @@ def _fingerprint(base_url: str, key: str) -> str:
     return hashlib.sha256(f"{base_url}|{key}".encode()).hexdigest()[:16]
 
 
-def _load_fail_cache() -> dict[str, dict]:
-    try:
-        with open(USAGE_CACHE_FILE) as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    entries = data.get("entries") if isinstance(data, dict) else None
-    return dict(entries) if isinstance(entries, dict) else {}
+def _load_fail_cache(config_path: str | None = None) -> dict[str, dict]:
+    from flexgate import db
+
+    if config_path:
+        entries = db.get_kv(config_path, "usage", "fail_cache", None)
+        if isinstance(entries, dict):
+            return dict(entries)
+        try:
+            with open(USAGE_CACHE_FILE) as f:
+                data = json.load(f)
+            legacy = data.get("entries") if isinstance(data, dict) else None
+            if isinstance(legacy, dict) and legacy:
+                db.set_kv(config_path, "usage", "fail_cache", legacy)
+                try:
+                    os.remove(USAGE_CACHE_FILE)
+                except OSError:
+                    pass
+                return dict(legacy)
+        except (OSError, ValueError):
+            pass
+    return {}
 
 
-def _save_fail_cache(entries: dict[str, dict]) -> None:
-    tmp = USAGE_CACHE_FILE + ".tmp"
-    try:
-        with open(tmp, "w") as f:
-            json.dump({"entries": entries}, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, USAGE_CACHE_FILE)
-    except OSError:
-        logger.debug("could not write usage cache", exc_info=True)
+def _save_fail_cache(entries: dict[str, dict], config_path: str | None = None) -> None:
+    from flexgate import db
+
+    if config_path:
+        try:
+            db.set_kv(config_path, "usage", "fail_cache", entries)
+        except Exception:
+            logger.debug("could not write usage cache", exc_info=True)
 
 
 def _fmt_age(iso: str) -> str:
@@ -959,7 +972,8 @@ async def check_all_usage(
     (marked `skipped`) unless `force` is set; the cache is updated afterwards.
     """
     results: dict[str, list[UsageResult]] = {}
-    cache = _load_fail_cache()
+    config_path = getattr(config, "source_path", None)
+    cache = _load_fail_cache(config_path)
     view: dict[str, dict] = {} if force else cache
     owned, _duplicates = _owner_plan(config)
     async with httpx.AsyncClient() as client:
@@ -983,7 +997,7 @@ async def check_all_usage(
         results[name].append(result)
         changed = changed or touched
     if changed:
-        _save_fail_cache(cache)
+        _save_fail_cache(cache, config_path)
     return results
 
 

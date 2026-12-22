@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import httpx
 import yaml
 
+from flexgate import db
 from flexgate.config import (
     ApiKey,
     GatewayConfig,
@@ -18,6 +19,7 @@ from flexgate.config import (
     load_config,
     save_config,
 )
+from flexgate.migrate import read_raw_config
 from flexgate.proxy import _apply_pool_strategy, handle_pool_request
 from flexgate.router import NoTargetAvailableError, resolve_pool_targets
 from flexgate.server import create_app
@@ -68,7 +70,7 @@ class SchemaTests(unittest.TestCase):
             self.assertFalse(pool.targets[0].disabled)
             self.assertEqual(cfg.routes[1].strategy, "auto")
             save_config(cfg, path)
-            raw = yaml.safe_load(open(path))
+            raw = read_raw_config(path)
             self.assertEqual(raw["routes"][0]["strategy"], "failover")
             self.assertTrue(raw["routes"][0]["targets"][1]["disabled"])
             self.assertNotIn("strategy", raw["routes"][1])
@@ -233,11 +235,8 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         await self.client.aclose()
         self.dir.cleanup()
 
-    def _draft_files(self):
-        return [
-            os.path.join(self.dir.name, name)
-            for name in ("config.draft.providers.json", "config.draft.routes.yml")
-        ]
+    def _draft(self, scope: str):
+        return db.get_draft(self.path, "default", scope)
 
     def _edited_sections(self):
         return (
@@ -287,14 +286,15 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("confirm(", resp.text)
 
     async def test_draft_save_leaves_live_config_untouched(self):
-        before = open(self.path).read()
+        before = read_raw_config(self.path)
         providers, routes = self._edited_sections()
         saved = await self.client.post(
             "/config/api/draft", json={"providers": providers, "routes": routes}
         )
         self.assertEqual(saved.status_code, 200, saved.text)
-        self.assertEqual(open(self.path).read(), before)
-        self.assertTrue(all(os.path.exists(p) for p in self._draft_files()))
+        self.assertEqual(read_raw_config(self.path), before)
+        self.assertEqual(self._draft("providers"), providers)
+        self.assertEqual(self._draft("routes"), routes)
 
         load = await self.client.get("/config/api/load")
         payload = load.json()
@@ -313,7 +313,8 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(
             os.path.exists(os.path.join(self.dir.name, resp.json()["backup"]))
         )
-        self.assertFalse(any(os.path.exists(p) for p in self._draft_files()))
+        self.assertIsNone(self._draft("providers"))
+        self.assertIsNone(self._draft("routes"))
 
         cfg = load_config(self.path)
         self.assertIn("p3", cfg.providers)
@@ -325,15 +326,15 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         providers, routes = self._edited_sections()
         saved = await self.client.post("/config/api/draft", json={"routes": routes})
         self.assertEqual(saved.status_code, 200, saved.text)
-        self.assertFalse(os.path.exists(self._draft_files()[0]))
-        self.assertTrue(os.path.exists(self._draft_files()[1]))
+        self.assertIsNone(self._draft("providers"))
+        self.assertEqual(self._draft("routes"), routes)
 
         applied = await self.client.post(
             "/config/api/apply", json={"scope": "providers", "providers": providers}
         )
         self.assertEqual(applied.status_code, 200, applied.text)
-        self.assertFalse(os.path.exists(self._draft_files()[0]))
-        self.assertTrue(os.path.exists(self._draft_files()[1]))
+        self.assertIsNone(self._draft("providers"))
+        self.assertEqual(self._draft("routes"), routes)
         self.assertIn("p3", load_config(self.path).providers)
         self.assertEqual(load_config(self.path).routes[1].pattern.pattern, ".*")
 
@@ -341,13 +342,14 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
             "/config/api/apply", json={"scope": "routes", "routes": routes}
         )
         self.assertEqual(applied.status_code, 200, applied.text)
-        self.assertFalse(any(os.path.exists(p) for p in self._draft_files()))
+        self.assertIsNone(self._draft("providers"))
+        self.assertIsNone(self._draft("routes"))
         cfg = load_config(self.path)
         self.assertIn("p3", cfg.providers)
         self.assertEqual(cfg.routes[1].strategy, "round_robin")
 
     async def test_apply_rejects_invalid_config_and_keeps_draft(self):
-        before = open(self.path).read()
+        before = read_raw_config(self.path)
         providers, routes = self._edited_sections()
         routes.append({"pattern": "^broken", "provider": "nope"})
         resp = await self.client.post(
@@ -355,8 +357,9 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(resp.status_code, 400)
         self.assertFalse(resp.json()["ok"])
-        self.assertEqual(open(self.path).read(), before)
-        self.assertTrue(all(os.path.exists(p) for p in self._draft_files()))
+        self.assertEqual(read_raw_config(self.path), before)
+        self.assertEqual(self._draft("providers"), providers)
+        self.assertEqual(self._draft("routes"), routes)
 
     async def test_discard_removes_draft(self):
         providers, routes = self._edited_sections()
@@ -365,15 +368,16 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
         )
         resp = await self.client.post("/config/api/discard", json={"scope": "providers"})
         self.assertEqual(resp.status_code, 200)
-        self.assertFalse(os.path.exists(self._draft_files()[0]))
-        self.assertTrue(os.path.exists(self._draft_files()[1]))
+        self.assertIsNone(self._draft("providers"))
+        assert self._draft("routes") is not None
         cfg = (await self.client.get("/config/api/load")).json()["config"]
         self.assertNotIn("p3", cfg["providers"])
         self.assertEqual(cfg["routes"][1]["strategy"], "round_robin")
 
         resp = await self.client.post("/config/api/discard", json={})
         self.assertEqual(resp.status_code, 200)
-        self.assertFalse(any(os.path.exists(p) for p in self._draft_files()))
+        self.assertIsNone(self._draft("providers"))
+        self.assertIsNone(self._draft("routes"))
         self.assertNotIn("p3", (await self.client.get("/config/api/load")).json()["config"]["providers"])
         self.assertEqual(
             (await self.client.get("/config/api/load")).json()["config"]["routes"][1].get("strategy", "auto"),
@@ -386,9 +390,7 @@ class ConfigUiEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         resp = await self.client.post("/config/api/ui", json={"palette_width": 420})
         self.assertEqual(resp.status_code, 200, resp.text)
-        self.assertTrue(
-            os.path.exists(os.path.join(self.dir.name, "config.ui.json"))
-        )
+        self.assertEqual(db.get_pref(self.path, "default", "ui")["palette_width"], 420)
         loaded = await self.client.get("/config/api/load")
         self.assertEqual(loaded.json()["ui"]["palette_width"], 420)
 

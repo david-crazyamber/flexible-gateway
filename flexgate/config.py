@@ -34,6 +34,32 @@ def is_placeholder_key(key: str) -> bool:
 
 
 @dataclass
+class ClientKey:
+    """A client-facing API key scoped to one profile (one config file).
+
+    ``models`` is an optional list of regex patterns matched against the
+    incoming (alias-normalized) model name; empty allows every model.
+    ``targets`` is an optional list of ``provider`` or ``provider/model``
+    entries limiting which upstream routing targets the key may use; empty
+    allows every target.
+    """
+    key: str
+    name: str = ""
+    models: list[str] = field(default_factory=list)
+    targets: list[str] = field(default_factory=list)
+
+    @property
+    def fingerprint(self) -> str:
+        import hashlib
+
+        return hashlib.sha256(self.key.encode()).hexdigest()[:16]
+
+    @property
+    def label(self) -> str:
+        return self.name or f"key:{self.fingerprint[:8]}"
+
+
+@dataclass
 class ApiKey:
     """One API key for a provider, with an optional human-readable note.
 
@@ -188,6 +214,7 @@ class GatewayConfig:
     providers: dict[str, ProviderConfig] = field(default_factory=dict)
     routes: list[RouteConfig] = field(default_factory=list)
     schedule: list[ScheduleEntry] = field(default_factory=list)
+    client_keys: list[ClientKey] = field(default_factory=list)
     claude_settings: ClaudeSettings = field(default_factory=ClaudeSettings)
 
 
@@ -356,6 +383,82 @@ def _parse_api_keys(name: str, prov: dict) -> list[ApiKey]:
     return keys
 
 
+def _parse_client_keys(raw: object, providers: dict[str, ProviderConfig]) -> list[ClientKey]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("client_keys must be a list")
+    keys: list[ClientKey] = []
+    seen_keys: set[str] = set()
+    seen_names: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            data: dict = {"key": item}
+        elif isinstance(item, dict):
+            data = item
+        else:
+            raise ValueError("each client_keys entry must be a key string or a mapping")
+        key = data.get("key")
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError("each client_keys entry needs a non-empty 'key'")
+        key = key.strip()
+        if key in seen_keys:
+            raise ValueError(f"duplicate client key {key[:8]}***")
+        seen_keys.add(key)
+        name = str(data.get("name") or "").strip()
+        if name:
+            if name in seen_names:
+                raise ValueError(f"duplicate client key name '{name}'")
+            seen_names.add(name)
+        models_raw = data.get("models", [])
+        if isinstance(models_raw, str):
+            models_raw = [models_raw]
+        if not isinstance(models_raw, list):
+            raise ValueError(f"client key '{name or key[:8] + '***'}': 'models' must be a list")
+        models: list[str] = []
+        for pat in models_raw:
+            if not isinstance(pat, str) or not pat:
+                raise ValueError(f"client key '{name or key[:8] + '***'}': 'models' entries must be non-empty regex strings")
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                raise ValueError(f"client key '{name or key[:8] + '***'}': invalid model regex {pat!r}: {exc}") from exc
+            models.append(pat)
+        targets_raw = data.get("targets", [])
+        if isinstance(targets_raw, str):
+            targets_raw = [targets_raw]
+        if not isinstance(targets_raw, list):
+            raise ValueError(f"client key '{name or key[:8] + '***'}': 'targets' must be a list")
+        targets: list[str] = []
+        for target in targets_raw:
+            if not isinstance(target, str) or not target.strip() or target.strip().endswith("/"):
+                raise ValueError(f"client key '{name or key[:8] + '***'}': invalid target {target!r}")
+            target = target.strip()
+            prov_name = target.split("/", 1)[0]
+            if prov_name not in providers:
+                raise ValueError(f"client key '{name or key[:8] + '***'}': unknown target provider '{prov_name}'")
+            targets.append(target)
+        keys.append(ClientKey(key=key, name=name, models=models, targets=targets))
+    return keys
+
+
+def _serialize_client_keys(keys: list[ClientKey]) -> list[dict | str]:
+    out: list[dict | str] = []
+    for ck in keys:
+        if not ck.name and not ck.models and not ck.targets:
+            out.append(ck.key)
+            continue
+        data: dict = {"key": ck.key}
+        if ck.name:
+            data["name"] = ck.name
+        if ck.models:
+            data["models"] = list(ck.models)
+        if ck.targets:
+            data["targets"] = list(ck.targets)
+        out.append(data)
+    return out
+
+
 def _parse_strategy(pattern: str, raw: object) -> str:
     strategy = raw.get("strategy", "auto") if isinstance(raw, dict) else "auto"
     if strategy not in ROUTE_STRATEGIES:
@@ -450,15 +553,14 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
     return routes
 
 
-def load_config(path: str | None = None) -> GatewayConfig:
-    import yaml
+def config_exists(path: str | None = None) -> bool:
+    from flexgate import db
 
-    if path is None:
-        path = get_default_config_path()
+    return db.exists(path or get_default_config_path())
 
-    with open(path) as f:
-        raw = yaml.safe_load(f)
 
+def parse_config_raw(raw: object, path: str = "<config>") -> GatewayConfig:
+    """Validate and build a GatewayConfig from a raw config mapping."""
     if not isinstance(raw, dict):
         raise ValueError(f"Config file {path} must be a YAML mapping")
 
@@ -508,6 +610,7 @@ def load_config(path: str | None = None) -> GatewayConfig:
         )
 
     cfg.routes = _parse_routes(raw.get("routes", []), cfg.providers)
+    cfg.client_keys = _parse_client_keys(raw.get("client_keys"), cfg.providers)
 
     for entry in raw.get("schedule", []):
         cfg.schedule.append(ScheduleEntry(
@@ -526,6 +629,19 @@ def load_config(path: str | None = None) -> GatewayConfig:
             api_timeout_ms=cs.get("api_timeout_ms", cfg.claude_settings.api_timeout_ms),
         )
 
+    return cfg
+
+
+def load_config(path: str | None = None) -> GatewayConfig:
+    from flexgate import db
+
+    if path is None:
+        path = get_default_config_path()
+    raw = db.load_raw(path)
+    if raw is None:
+        raise FileNotFoundError(f"Config not found: {path}")
+    cfg = parse_config_raw(raw, path)
+    cfg.source_path = os.path.abspath(path)
     return cfg
 
 
@@ -634,6 +750,8 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
         },
         "routes": _serialize_routes(cfg.routes),
     }
+    if cfg.client_keys:
+        data["client_keys"] = _serialize_client_keys(cfg.client_keys)
 
     for name, prov in cfg.providers.items():
         entry: dict = {
@@ -661,8 +779,9 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
             })
         data["schedule"] = schedule_data
 
-    with open(path, "w") as f:
-        yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    from flexgate import db
+
+    db.save_raw(path, data)
 
 
 TIER_PATTERNS: dict[str, str] = {

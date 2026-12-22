@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -14,8 +15,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from flexgate.config import GatewayConfig, get_default_config_path, load_config
+from flexgate.config import ClientKey, GatewayConfig, get_default_config_path, load_config
 from flexgate.config_ui import (
+    client_keys_list,
+    client_keys_save,
     config_load,
     config_page,
     draft_apply,
@@ -38,12 +41,14 @@ from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_pool_request, handle_request
 from flexgate.stats import load_stats
 from flexgate.profile import effective_config_path
+from flexgate import db
 from flexgate.responses import (
     TranslationError,
     responses_request_to_anthropic,
     translate_response,
 )
 from flexgate.router import (
+    ClientKeyForbiddenError,
     NoRouteMatchError,
     NoTargetAvailableError,
     resolve,
@@ -62,14 +67,49 @@ def _error_json(error_type: str, message: str, status: int) -> JSONResponse:
     )
 
 
+def _extract_client_key(headers) -> str:
+    key = headers.get("x-api-key", "").strip()
+    if key:
+        return key
+    auth = headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _authenticate(request: Request) -> tuple[ClientKey | None, JSONResponse | None]:
+    """Enforce client_keys when configured; no keys configured keeps legacy open access."""
+    config: GatewayConfig = request.app.state.config
+    if not config.client_keys:
+        return None, None
+    presented = _extract_client_key(request.headers)
+    if presented:
+        for ck in config.client_keys:
+            if hmac.compare_digest(ck.key, presented):
+                request.state.client_key = ck
+                return ck, None
+    logger.warning(
+        "Rejected %s %s: invalid or missing client API key",
+        request.method, request.url.path,
+    )
+    return None, error_json(
+        "Invalid or missing client API key", 401, "authentication_error", "invalid_api_key"
+    )
+
+
 def _make_record(request: Request):
     stats = getattr(request.app.state, "stats", None)
     if stats is None:
         return None
     profile = getattr(request.app.state, "profile", "default")
+    client_key = getattr(request.state, "client_key", None)
+    key_label = client_key.label if client_key else ""
 
     def record(pattern, model, input_tokens=0, output_tokens=0):
-        stats.record(pattern, model, input_tokens, output_tokens, profile=profile)
+        stats.record(
+            pattern, model, input_tokens, output_tokens,
+            profile=profile, client_key=key_label,
+        )
 
     return record
 
@@ -103,6 +143,10 @@ async def messages(request: Request) -> JSONResponse:
     t0 = time.monotonic()
     config: GatewayConfig = request.app.state.config
     client: httpx.AsyncClient = request.app.state.client
+    client_key, auth_error = _authenticate(request)
+    if auth_error is not None:
+        return auth_error
+    client_key_fp = client_key.fingerprint if client_key else ""
 
     body_bytes = await request.body()
     try:
@@ -113,23 +157,29 @@ async def messages(request: Request) -> JSONResponse:
     model_name = body_json.get("model", "")
 
     try:
-        provider, model_override, schedule_name, route = resolve(config, model_name)
+        provider, model_override, schedule_name, route = resolve(
+            config, model_name, client_key=client_key
+        )
     except NoRouteMatchError as exc:
         return _error_json("not_found_error", str(exc), 503)
+    except ClientKeyForbiddenError as exc:
+        return _error_json("permission_error", str(exc), 403)
 
     incoming_headers = dict(request.headers)
     scheduler: QuotaScheduler | None = getattr(request.app.state, "scheduler", None)
     if route.is_pool:
         try:
-            targets = resolve_pool_targets(config, route)
+            targets = resolve_pool_targets(config, route, client_key=client_key)
         except NoTargetAvailableError as exc:
             return _error_json("not_found_error", str(exc), 503)
+        except ClientKeyForbiddenError as exc:
+            return _error_json("permission_error", str(exc), 403)
         pool_label = f"pool({','.join(f'{p.name}/{m}' for p, m, _ in targets)})"
         logger.info("[%s] %s -> %s", schedule_name, model_name, pool_label)
         assert scheduler is not None
         resp = await handle_pool_request(
             client, body_json, incoming_headers, targets, route, scheduler, request=request,
-            record=_make_record(request),
+            record=_make_record(request), client_key_fp=client_key_fp,
         )
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         logger.info(
@@ -144,6 +194,7 @@ async def messages(request: Request) -> JSONResponse:
     resp = await handle_request(
         client, body_bytes, body_json, incoming_headers, provider, model_override, route,
         scheduler=scheduler, request=request, record=_make_record(request),
+        client_key_fp=client_key_fp,
     )
 
     elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -164,6 +215,10 @@ async def responses(request: Request) -> JSONResponse:
     t0 = time.monotonic()
     config: GatewayConfig = request.app.state.config
     client: httpx.AsyncClient = request.app.state.client
+    client_key, auth_error = _authenticate(request)
+    if auth_error is not None:
+        return auth_error
+    client_key_fp = client_key.fingerprint if client_key else ""
 
     body_bytes = await request.body()
     try:
@@ -174,9 +229,13 @@ async def responses(request: Request) -> JSONResponse:
     model_name = body_json.get("model", "")
 
     try:
-        provider, model_override, schedule_name, route = resolve(config, model_name)
+        provider, model_override, schedule_name, route = resolve(
+            config, model_name, client_key=client_key
+        )
     except NoRouteMatchError as exc:
         return error_json(str(exc), 503, "not_found_error", "route_not_found")
+    except ClientKeyForbiddenError as exc:
+        return error_json(str(exc), 403, "permission_error", "model_not_allowed")
 
     display_model = model_override or model_name
     native = provider.wire == "responses"
@@ -190,9 +249,11 @@ async def responses(request: Request) -> JSONResponse:
     scheduler: QuotaScheduler | None = getattr(request.app.state, "scheduler", None)
     if route.is_pool:
         try:
-            targets = resolve_pool_targets(config, route)
+            targets = resolve_pool_targets(config, route, client_key=client_key)
         except NoTargetAvailableError as exc:
             return error_json(str(exc), 503, "not_found_error", "route_not_found")
+        except ClientKeyForbiddenError as exc:
+            return error_json(str(exc), 403, "permission_error", "model_not_allowed")
         pool_label = f"pool({','.join(f'{p.name}/{m}' for p, m, _ in targets)})"
         logger.info("[%s] %s -> %s [responses->pool]", schedule_name, model_name, pool_label)
         try:
@@ -204,7 +265,7 @@ async def responses(request: Request) -> JSONResponse:
         assert scheduler is not None
         upstream = await handle_pool_request(
             client, anthropic_body, incoming_headers, targets, route, scheduler, request=request,
-            record=_make_record(request),
+            record=_make_record(request), client_key_fp=client_key_fp,
         )
         resp = translate_response(upstream, ctx)
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -218,6 +279,7 @@ async def responses(request: Request) -> JSONResponse:
         resp = await handle_request(
             client, body_bytes, body_json, incoming_headers, provider, model_override, route,
             scheduler=scheduler, request=request, record=_make_record(request),
+            client_key_fp=client_key_fp,
         )
     else:
         try:
@@ -227,6 +289,7 @@ async def responses(request: Request) -> JSONResponse:
         upstream = await handle_request(
             client, b"", anthropic_body, incoming_headers, provider, model_override, route,
             scheduler=scheduler, request=request, record=_make_record(request),
+            client_key_fp=client_key_fp,
         )
         resp = translate_response(upstream, ctx)
 
@@ -262,9 +325,8 @@ async def _watch_config(app, base_config_path: str | None) -> None:
             if not base_config_path:
                 continue
             effective, _name = effective_config_path(base_config_path)
-            try:
-                mtime = os.path.getmtime(effective)
-            except OSError:
+            mtime = db.db_mtime(effective)
+            if mtime is None:
                 continue
             if last == (effective, mtime):
                 continue
@@ -293,11 +355,20 @@ def create_app(
     scheduler = QuotaScheduler()
     stats = load_stats(base_config_path or config_path) if (base_config_path or config_path) else None
 
+    def _authed_images(handler):
+        async def endpoint(request: Request):
+            _key, auth_error = _authenticate(request)
+            if auth_error is not None:
+                return auth_error
+            return await handler(request)
+
+        return endpoint
+
     routes = [
         Route("/v1/messages", messages, methods=["POST"]),
         Route("/v1/responses", responses, methods=["POST"]),
-        Route("/v1/images/generations", images_generate, methods=["POST"]),
-        Route("/v1/images/edits", images_edits, methods=["POST"]),
+        Route("/v1/images/generations", _authed_images(images_generate), methods=["POST"]),
+        Route("/v1/images/edits", _authed_images(images_edits), methods=["POST"]),
         # Config management UI (localhost only, same port as the gateway).
         Route("/config", config_page, methods=["GET"]),
         Route("/config/api/load", config_load, methods=["GET"]),
@@ -309,6 +380,8 @@ def create_app(
         Route("/config/api/ui", ui_save, methods=["POST"]),
         Route("/config/api/stats", stats_snapshot, methods=["GET"]),
         Route("/config/api/stats/clear", stats_clear, methods=["POST"]),
+        Route("/config/api/client-keys", client_keys_list, methods=["GET"]),
+        Route("/config/api/client-keys", client_keys_save, methods=["POST"]),
         Route("/config/api/profiles", profiles_list, methods=["GET"]),
         Route("/config/api/profiles/switch", profiles_switch, methods=["POST"]),
         Route("/config/api/profiles/new", profiles_new, methods=["POST"]),

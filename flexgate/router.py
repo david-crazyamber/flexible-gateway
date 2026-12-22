@@ -4,7 +4,7 @@ import logging
 import re
 from datetime import datetime
 
-from flexgate.config import GatewayConfig, ProviderConfig, RouteConfig
+from flexgate.config import ClientKey, GatewayConfig, ProviderConfig, RouteConfig
 
 logger = logging.getLogger("flexgate")
 
@@ -17,6 +17,10 @@ class NoRouteMatchError(Exception):
 
 class NoTargetAvailableError(Exception):
     """Every member of a matched pool route is disabled."""
+
+
+class ClientKeyForbiddenError(Exception):
+    """The client API key is not allowed to use the requested model/target."""
 
 
 def _current_minutes() -> int:
@@ -64,7 +68,30 @@ def _normalize_model(model: str) -> str:
     return model
 
 
-def resolve(config: GatewayConfig, model: str) -> tuple[ProviderConfig, str | None, str, RouteConfig]:
+def _target_allowed(client_key: ClientKey | None, provider_name: str, model: str) -> bool:
+    if client_key is None or not client_key.targets:
+        return True
+    for entry in client_key.targets:
+        if "/" in entry:
+            prov, allowed_model = entry.split("/", 1)
+            if prov == provider_name and allowed_model.casefold() == model.casefold():
+                return True
+        elif entry == provider_name:
+            return True
+    return False
+
+
+def _model_allowed(client_key: ClientKey | None, model: str) -> bool:
+    if client_key is None or not client_key.models:
+        return True
+    return any(re.search(pattern, model) for pattern in client_key.models)
+
+
+def resolve(
+    config: GatewayConfig,
+    model: str,
+    client_key: ClientKey | None = None,
+) -> tuple[ProviderConfig, str | None, str, RouteConfig]:
     """Return (provider, model_override, schedule_name, route) for the match.
 
     model_override is always a concrete model name: if the matched route omits
@@ -74,6 +101,10 @@ def resolve(config: GatewayConfig, model: str) -> tuple[ProviderConfig, str | No
     """
     now = _current_minutes()
     normalized = _normalize_model(model)
+    if not _model_allowed(client_key, normalized):
+        raise ClientKeyForbiddenError(
+            f"Client key '{client_key.label}' is not allowed to use model: {model}"
+        )
 
     for entry in config.schedule:
         if _in_window(now, entry.start_minutes, entry.end_minutes):
@@ -81,6 +112,17 @@ def resolve(config: GatewayConfig, model: str) -> tuple[ProviderConfig, str | No
             if route:
                 provider = config.providers[route.provider_name]
                 model_override = _resolve_model(provider, route, model)
+                if route.is_pool:
+                    allowed = any(
+                        _target_allowed(client_key, t.provider_name, t.model or config.providers[t.provider_name].default_model or "")
+                        for t in route.targets
+                    )
+                else:
+                    allowed = _target_allowed(client_key, provider.name, model_override)
+                if not allowed:
+                    raise ClientKeyForbiddenError(
+                        f"Client key '{client_key.label}' is not allowed to route model: {model}"
+                    )
                 label = entry.name or f"{entry.start_minutes//60:02d}:{entry.start_minutes%60:02d}-{entry.end_minutes//60:02d}:{entry.end_minutes%60:02d}"
                 logger.debug("schedule [%s] matched for model %s", label, model)
                 return provider, model_override, label, route
@@ -89,26 +131,47 @@ def resolve(config: GatewayConfig, model: str) -> tuple[ProviderConfig, str | No
     if route:
         provider = config.providers[route.provider_name]
         model_override = _resolve_model(provider, route, model)
+        if route.is_pool:
+            allowed = any(
+                _target_allowed(client_key, t.provider_name, t.model or config.providers[t.provider_name].default_model or "")
+                for t in route.targets
+            )
+        else:
+            allowed = _target_allowed(client_key, provider.name, model_override)
+        if not allowed:
+            raise ClientKeyForbiddenError(
+                f"Client key '{client_key.label}' is not allowed to route model: {model}"
+            )
         return provider, model_override, "default", route
 
     raise NoRouteMatchError(model)
 
 
 def resolve_pool_targets(
-    config: GatewayConfig, route: RouteConfig
+    config: GatewayConfig,
+    route: RouteConfig,
+    client_key: ClientKey | None = None,
 ) -> list[tuple[ProviderConfig, str, float]]:
     """Expand a multi-target pool route into concrete ``(provider, model, weight)`` tuples."""
     targets: list[tuple[ProviderConfig, str, float]] = []
+    allowed_any = False
     for t in route.targets:
-        if t.disabled:
-            continue
         provider = config.providers[t.provider_name]
         model = t.model or provider.default_model
         if not model:
             raise ValueError(
                 f"Pool target '{t.provider_name}' has no model and no available_models"
             )
+        if not _target_allowed(client_key, provider.name, model):
+            continue
+        allowed_any = True
+        if t.disabled:
+            continue
         targets.append((provider, model, t.weight))
+    if client_key is not None and client_key.targets and not allowed_any:
+        raise ClientKeyForbiddenError(
+            f"Client key '{client_key.label}' is not allowed to route this model"
+        )
     if not targets:
         raise NoTargetAvailableError(
             f"Route '{route.pattern.pattern}': every target is disabled — enable one in the config UI"

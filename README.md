@@ -135,8 +135,8 @@ flexgate service install
 
 ### Docker
 
-容器只需要挂载 `data/` 一个目录（`config.yaml`、`profiles/`、统计数据库、
-usage 缓存都在里面）：
+容器只需要挂载 `data/` 一个目录（系统数据库 `flexgate.db`、主密钥
+`flexgate.key`；旧版 `config.yaml` / 备份文件首次导入成功后会自动清理）：
 
 ```bash
 docker build -t flexgate .
@@ -153,9 +153,9 @@ docker compose run --rm flexgate config init
 ## 快速开始
 
 ```bash
-# 1. 初始化配置文件（~/.flexgate/config.yaml）
+# 1. 初始化配置（写入加密系统数据库 ~/.flexgate/flexgate.db）
 flexgate config init
-# 编辑 ~/.flexgate/config.yaml 填入你的 API key
+# 通过 flexgate settings import / config edit 或配置页填入 API key
 
 # 2. 从已有 Claude Code 配置自动导入（可选）
 flexgate settings import         # 读取 ~/.claude/settings.json* 中的凭证
@@ -182,20 +182,20 @@ flexgate service start          # 或前台调试：flexgate run
 - 拖动：普通拖动路由会在移动路由卡片的同时带动它连接的模型卡片；按住 `Shift` 只移动路由卡片
 - 缩放：悬浮工具条提供 50%–200% 缩放、重置视图、自动布局和颜色/透明度设置
 - 路由策略：`auto` / `failover` / `round_robin` / `random`，可通过「路由策略帮助」查看说明
-- 先草稿后生效：修改自动保存为同目录草稿，点击「应用」后备份并原子替换 `config.yaml`，约 2 秒后热加载生效
-- 画布节点位置、左侧列表宽度、卡片颜色/透明度保存在 `config.ui.json`
+- 先草稿后生效：修改自动保存为数据库草稿，点击「应用」后备份并写入加密配置，约 2 秒后热加载生效
+- 画布节点位置、左侧列表宽度、卡片颜色/透明度保存在系统数据库
 
 该界面默认面向本机使用（网关监听 `127.0.0.1`、无鉴权），不要将 `/config` 直接暴露到公网。详细说明见 [配置管理界面文档](docs/config-ui.md)。
 
 ## Profile（多配置切换与分发）
 
-一个 profile 就是完整的一套 providers + 路由（含 API key）。你自己的主配置是内置的 `default`（即 `config.yaml` 本身），还可以新建命名 profile，或在多人之间互相导入导出——流量不够用时切到朋友的 profile 继续用，同一个网关进程即刻生效。
+一个 profile 就是完整的一套 providers + 路由（含 API key）。你自己的主配置是内置的 `default`，还可以新建命名 profile，或在多人之间互相导入导出——流量不够用时切到朋友的 profile 继续用，同一个网关进程即刻生效。
 
-- 存储：`config.yaml` 同级的 `profiles/` 目录，每个命名 profile 一个完整 config YAML（0600）；`profiles/active` 标记文件指明当前激活的是哪个。切换只写这个标记，**从不改写 `config.yaml`**；激活的 profile 重启后仍然保持
+- 存储：所有 profile（包括 API key 等敏感字段）整包用 AES-256-GCM 加密存放在系统数据库 `flexgate.db` 中；主密钥来自 `FLEXGATE_MASTER_KEY` 或同目录 `flexgate.key`（0600）。切换只更新数据库中的 active profile，激活的 profile 重启后仍然保持。旧版 `config.yaml` / `profiles/*.yaml` 会在首次读取时自动导入，导入成功后旧明文文件会被清理
 - 切换：配置页右上角 Profile 下拉，热切（约 2 秒内生效），无需重启
 - 导出/导入：导出时设一个密码，生成单个 `.flexgate-profile` 文件（scrypt + AES-GCM 加密，文件内不含密码）；对方在配置页导入时输同一密码即可。也接受明文 YAML 导入
-- 统计按 profile 隔离：每行的统计归属当前 profile，切换后只看到本 profile 的数据（`config.stats.db` 全 profile 共用一张表）
-- 注意：`flexgate status` / `usage` 始终读取主 `config.yaml`，不看激活的 profile
+- 统计按 profile 隔离：与配置共用 `flexgate.db`，events 表按 profile 和 client_key 区分
+- 注意：`flexgate status` / `usage` 始终读取 `default` profile，不看激活的 profile
 
 ## 命令参考
 
@@ -460,13 +460,9 @@ API_TIMEOUT_MS、三个 `ANTHROPIC_DEFAULT_*_MODEL`），settings.json 中的
 
 | 文件 | 说明 |
 |------|------|
-| `~/.flexgate/config.yaml` | 主配置文件 |
-| `~/.flexgate/service-state.json` | 最近一次成功启动所应用的 config 路径与 endpoint |
-| `~/.flexgate/update-check.json` | PyPI 新版本检查的缓存（24h 有效期） |
-| `~/.flexgate/usage-cache.json` | 用量查询失败缓存（key 指纹 + 错误文本；`usage --force` 重查后更新） |
-| `~/.flexgate/config.draft.providers.json` | config UI 的 provider 草稿（含 key，权限 0600；应用后删除） |
-| `~/.flexgate/config.draft.routes.yml` | config UI 的路由草稿（应用后删除） |
-| `~/.flexgate/config.ui.json` | config UI 偏好（画布节点位置、列表宽度、卡片颜色/透明度） |
+| `~/.flexgate/flexgate.db` | 系统数据库（0600；加密配置/profile/API keys、草稿、UI 偏好、统计、usage/update 缓存、服务状态） |
+| `~/.flexgate/flexgate.key` | 数据库主密钥（0600；也可用 `FLEXGATE_MASTER_KEY` 覆盖） |
+| `~/.flexgate/config.yaml` | 旧版兼容文件：仅首次导入，导入成功后自动清理（sync 仍以 YAML 文档交换） |
 | `~/.config/systemd/user/flexgate.service` | 唯一的持久化服务 unit |
 | systemd journal | 服务日志（`flexgate log`，即 `journalctl --user -u flexgate`） |
 
@@ -634,6 +630,6 @@ routes:                          # 从上到下匹配，首个命中生效
 
 - 配置默认存放在 `~/.flexgate/`，全局安装后可在任意目录管理 systemd 用户服务
 - Linux 持久化运行统一使用 `flexgate service`；不要额外启动独立后台进程
-- `config.yaml` 已加入 `.gitignore`，不会被提交到 Git
+- `config.yaml`、`flexgate.db`、`flexgate.key` 均已加入 `.gitignore`，不会被提交到 Git
 - 请使用 `config.yaml.template` 作为参考模板
 - 如果 API 密钥曾经被推送到远程仓库，请立即轮换（rotate）该密钥

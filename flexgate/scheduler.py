@@ -75,7 +75,7 @@ def _digest(prev: str, payload: Any) -> str:
     return hashlib.sha256(f"{prev}|{encoded}".encode()).hexdigest()[:16]
 
 
-def extract_prefix_hashes(body_json: dict, wire: str = "anthropic") -> tuple[str, ...]:
+def extract_prefix_hashes(body_json: dict, wire: str = "anthropic", seed: str = "") -> tuple[str, ...]:
     """Build an incremental hash chain starting at the first message/input item.
 
     Shared system/tools alone are never returned as a matchable prefix: two
@@ -110,7 +110,9 @@ def extract_prefix_hashes(body_json: dict, wire: str = "anthropic") -> tuple[str
     if not items:
         return ()
 
-    acc = _digest("root", header)
+    # A client API key fingerprint seeds the chain so two clients with
+    # identical prompts keep independent prefix-affinity bindings.
+    acc = _digest("root", {"seed": seed, **header} if seed else header)
     chain: list[str] = []
     for item in items:
         acc = _digest(acc, item)
@@ -870,6 +872,7 @@ class QuotaScheduler:
         provider: ProviderConfig,
         body_json: dict,
         route: RouteConfig,
+        client_key_fp: str = "",
     ) -> DispatchPlan:
         """Return ordered candidate key indices and prefix match metadata.
 
@@ -895,7 +898,7 @@ class QuotaScheduler:
 
         now_mono = self._mono()
         hashes = (
-            extract_prefix_hashes(body_json, provider.wire)
+            extract_prefix_hashes(body_json, provider.wire, seed=client_key_fp)
             if cfg.prefix_sticky != "off"
             else ()
         )
@@ -1012,6 +1015,7 @@ class QuotaScheduler:
         *,
         wire: str = "anthropic",
         prefer_multimodal_models: set[str] | None = None,
+        client_key_fp: str = "",
     ) -> PoolDispatchPlan:
         """Rank all non-exhausted ``(provider, model, key)`` candidates across a pool.
 
@@ -1029,7 +1033,7 @@ class QuotaScheduler:
                 all_candidates.append(PoolCandidate(prov, model, idx, entry, weight))
 
         hashes = (
-            extract_prefix_hashes(body_json, wire)
+            extract_prefix_hashes(body_json, wire, seed=client_key_fp)
             if sched_cfg.prefix_sticky != "off"
             else ()
         )

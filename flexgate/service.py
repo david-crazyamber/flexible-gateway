@@ -20,7 +20,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 
-from flexgate.config import FLEXGATE_HOME, get_default_config_path, load_config
+from flexgate.config import FLEXGATE_HOME, config_exists, get_default_config_path, load_config
 from flexgate.ui import bold, dim, err, fail, green, ok, red, yellow
 
 SERVICE_NAME = "flexgate.service"
@@ -283,7 +283,7 @@ def _validate_persistent_config(config_path: str) -> str:
             f"Copy it to {get_default_config_path()} or another durable path first.",
             1,
         )
-    if not os.path.exists(config_abs):
+    if not config_exists(config_abs):
         err(f"Config not found: {config_abs} — run 'flexgate config init' first.", 1)
     try:
         load_config(config_abs)
@@ -303,7 +303,7 @@ def _unit_repair_reason(config_path: str) -> str | None:
         )
     if _is_temporary_path(installed_config):
         return f"unit references temporary config {installed_config}"
-    if not os.path.exists(installed_config):
+    if not config_exists(installed_config):
         return f"configured file is missing: {installed_config}"
     content = _read_unit_content()
     if UNIT_MARKER not in content or " -m flexgate.main " not in content:
@@ -316,54 +316,64 @@ def _unit_repair_reason(config_path: str) -> str | None:
 
 # ── applied runtime state ─────────────────────────────────────────
 
-def _read_applied_state() -> AppliedState | None:
+def _state_config_path(config_path: str | None = None) -> str:
+    return config_path or _installed_config_path() or get_default_config_path()
+
+
+def _read_applied_state_payload(config_path: str | None = None) -> dict | None:
+    from flexgate import db
+
+    path = _state_config_path(config_path)
+    try:
+        raw = db.get_kv(path, "service", "applied_state", None)
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
     try:
         with open(STATE_FILE) as file:
             raw = json.load(file)
-        config_path = raw["config_path"]
+        return raw if isinstance(raw, dict) else None
+    except (OSError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _read_applied_state(config_path: str | None = None) -> AppliedState | None:
+    raw = _read_applied_state_payload(config_path)
+    if raw is None:
+        return None
+    try:
+        path = raw["config_path"]
         host = raw["host"]
         port = raw["port"]
         if (
-            not isinstance(config_path, str)
+            not isinstance(path, str)
             or not isinstance(host, str)
             or isinstance(port, bool)
             or not isinstance(port, int)
         ):
             return None
         return AppliedState(
-            config_path=os.path.realpath(config_path),
+            config_path=os.path.realpath(path),
             host=host,
             port=port,
         )
-    except (OSError, KeyError, TypeError, json.JSONDecodeError):
+    except (KeyError, TypeError):
         return None
 
 
 def _write_applied_state(config_path: str) -> None:
+    from flexgate import db
+
     config = load_config(config_path)
-    os.makedirs(FLEXGATE_HOME, exist_ok=True)
-    temp_path = ""
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            dir=FLEXGATE_HOME,
-            prefix=".service-state.",
-            delete=False,
-        ) as file:
-            json.dump(
-                {
-                    "config_path": os.path.realpath(config_path),
-                    "host": config.server.host,
-                    "port": config.server.port,
-                },
-                file,
-            )
-            temp_path = file.name
-        os.chmod(temp_path, 0o600)
-        os.replace(temp_path, STATE_FILE)
-    except OSError as e:
-        if temp_path:
-            _remove_file(temp_path)
+        db.set_kv(config_path, "service", "applied_state", {
+            "config_path": os.path.realpath(config_path),
+            "host": config.server.host,
+            "port": config.server.port,
+            "written_ns": time.time_ns(),
+        })
+    except Exception as e:
         print(yellow(f"Warning: could not record applied service state: {e}"))
 
 
@@ -373,7 +383,7 @@ def record_applied_state(config_path: str) -> None:
 
 
 def _runtime_matches(config_path: str) -> bool:
-    state = _read_applied_state()
+    state = _read_applied_state(config_path)
     if state is None:
         return False
     config = load_config(config_path)
@@ -392,7 +402,8 @@ def _bootstrap_applied_state() -> None:
     if state is not None and main_pid:
         try:
             process_started = os.stat(f"/proc/{main_pid}").st_ctime_ns
-            state_written = os.stat(STATE_FILE).st_mtime_ns
+            raw_state = _read_applied_state_payload() or {}
+            state_written = int(raw_state.get("written_ns", 0))
         except OSError:
             pass
         else:
@@ -401,7 +412,7 @@ def _bootstrap_applied_state() -> None:
     config_path = _installed_config_path()
     if (
         not config_path
-        or not os.path.exists(config_path)
+        or not config_exists(config_path)
         or _is_temporary_path(config_path)
     ):
         return
@@ -412,7 +423,8 @@ def _bootstrap_applied_state() -> None:
     if main_pid:
         try:
             process_started = os.stat(f"/proc/{main_pid}").st_ctime_ns
-            config_written = os.stat(config_path).st_mtime_ns
+            from flexgate import db
+            config_written = int((db.db_mtime(config_path) or 0) * 1e9)
         except OSError:
             return
         if config_written > process_started:
@@ -525,7 +537,7 @@ def _select_config(
         and (
             installed_config is None
             or _is_temporary_path(installed_config)
-            or not os.path.exists(installed_config)
+            or not config_exists(installed_config)
         )
     ):
         err(
@@ -539,7 +551,7 @@ def _select_config(
     if config_path is None and legacy.gateway_argv:
         config_path = _legacy_config_path(legacy)
     if config_path is None and installed_config:
-        if os.path.exists(installed_config) and not _is_temporary_path(installed_config):
+        if config_exists(installed_config) and not _is_temporary_path(installed_config):
             config_path = installed_config
     if config_path is None:
         config_path = get_default_config_path()
@@ -664,7 +676,7 @@ def _preflight_endpoint(config_path: str) -> None:
     config = load_config(config_path)
     target = (config.server.host, config.server.port)
     if _service_active():
-        state = _read_applied_state()
+        state = _read_applied_state(config_path)
         if state:
             applied = (state.host, state.port)
             if target == applied:
@@ -865,7 +877,7 @@ def _start_with_rollback(
 
 
 def _reload_validation_error(config_path: str) -> str | None:
-    if not os.path.exists(config_path):
+    if not config_exists(config_path):
         return f"configured file is missing: {config_path}"
     try:
         load_config(config_path)
@@ -1144,6 +1156,8 @@ def service_uninstall() -> None:
         ok(f"removed unit {dim(_unit_path())}")
     else:
         print(dim(f"No unit file at {_unit_path()}"))
+    from flexgate import db
+    db.set_kv(_state_config_path(), "service", "applied_state", None)
     _remove_file(STATE_FILE)
     _systemctl("daemon-reload", capture=True)
     _systemctl("reset-failed", SERVICE_NAME, capture=True)
@@ -1170,7 +1184,7 @@ def service_status() -> str | None:
         print(details)
     if config_path:
         print(f"\n{dim('Config:')} {config_path}")
-    state = _read_applied_state()
+    state = _read_applied_state(config_path)
     if state:
         print(f"{dim('Applied endpoint:')} {bold(f'{state.host}:{state.port}')}")
     return config_path
@@ -1198,7 +1212,7 @@ def service_status_info() -> dict:
     }
     if not available:
         info["systemd_reason"] = reason
-    state = _read_applied_state()
+    state = _read_applied_state(info.get("config"))
     if state:
         info["applied_endpoint"] = {"host": state.host, "port": state.port}
     return info

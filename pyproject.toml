@@ -3,7 +3,8 @@ name = "flexgate"
 description = "Flexible local API gateway for Claude Code — route models to different providers"
 readme = "README.md"
 requires-python = ">=3.11"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 authors = [{ name = "agony" }]
 dynamic = ["version"]
 dependencies = [

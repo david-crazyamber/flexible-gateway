@@ -1,11 +1,10 @@
 """Config management page served by the gateway at ``GET /config``.
 
-Edits never touch ``config.yaml`` directly: providers and routes are kept as
-a draft in two files next to it (``config.draft.providers.json`` and
-``config.draft.routes.yml``) which the page autosaves. Only the "应用"
-button merges the draft into the live config: validate with the normal
-loader, keep a timestamped backup, atomically replace the file. The gateway's
-2-second mtime watcher then applies the change.
+Edits never touch the live profile directly: providers and routes are kept as
+a draft in the system database (``flexgate.db``) which the page autosaves.
+Only the "应用" button merges the draft into the live encrypted profile:
+validate with the normal loader, keep a timestamped database backup, and
+save the profile. The gateway's 2-second watcher then applies the change.
 
 Trust boundary: this is localhost-only (the gateway binds 127.0.0.1 by
 default) and unauthenticated, like the rest of the gateway. POST endpoints
@@ -30,9 +29,11 @@ import yaml
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
-from flexgate.config import ApiKey, ProviderConfig, load_config
+from flexgate import __version__
+from flexgate.config import ApiKey, ProviderConfig, load_config, parse_config_raw
 from flexgate.healthcheck import _check_one, check_client_styles_async
 from flexgate.migrate import CURRENT_CONFIG_VERSION, read_raw_config
+from flexgate import db
 from flexgate.profile import (
     decrypt_profile,
     encrypt_profile,
@@ -66,59 +67,59 @@ async def _json_request(request: Request):
 
 
 async def config_page(request: Request) -> HTMLResponse:
-    return HTMLResponse(INDEX_HTML, headers={"Cache-Control": "no-store"})
+    html = INDEX_HTML.replace("{{FLEXGATE_VERSION}}", __version__)
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
-def _draft_paths(config_path: str) -> tuple[str, str]:
-    directory = os.path.dirname(os.path.abspath(config_path))
-    return (
-        os.path.join(directory, "config.draft.providers.json"),
-        os.path.join(directory, "config.draft.routes.yml"),
-    )
+def _profile_of(config_path: str) -> str:
+    return db.split_config_path(config_path)[1]
+
+
+def _legacy_dir(config_path: str) -> str:
+    return os.path.dirname(os.path.abspath(config_path))
 
 
 def _read_draft(config_path: str) -> tuple[dict | None, list | None]:
-    providers_path, routes_path = _draft_paths(config_path)
-    providers = routes = None
-    if os.path.exists(providers_path):
-        with open(providers_path, encoding="utf-8") as f:
-            providers = json.load(f)
-    if os.path.exists(routes_path):
-        with open(routes_path, encoding="utf-8") as f:
-            routes = yaml.safe_load(f)
+    profile = _profile_of(config_path)
+    providers = db.get_draft(config_path, profile, "providers")
+    routes = db.get_draft(config_path, profile, "routes")
+    legacy_dir = _legacy_dir(config_path)
+    if providers is None:
+        legacy = os.path.join(legacy_dir, "config.draft.providers.json")
+        if os.path.exists(legacy):
+            with open(legacy, encoding="utf-8") as f:
+                providers = json.load(f)
+            db.set_draft(config_path, profile, "providers", providers)
+            _unlink(legacy)
+    if routes is None:
+        legacy = os.path.join(legacy_dir, "config.draft.routes.yml")
+        if os.path.exists(legacy):
+            with open(legacy, encoding="utf-8") as f:
+                routes = yaml.safe_load(f)
+            db.set_draft(config_path, profile, "routes", routes)
+            _unlink(legacy)
     return providers, routes
 
 
 def _remove_draft(config_path: str, scope: str = "all") -> None:
-    providers_path, routes_path = _draft_paths(config_path)
-    if scope in ("all", "providers"):
-        _unlink(providers_path)
-    if scope in ("all", "routes"):
-        _unlink(routes_path)
-
-
-def _ui_path(config_path: str) -> str:
-    return os.path.join(os.path.dirname(os.path.abspath(config_path)), "config.ui.json")
+    db.delete_draft(config_path, _profile_of(config_path), scope)
 
 
 def _read_ui(config_path: str) -> dict:
-    path = _ui_path(config_path)
-    if not os.path.exists(path):
-        return {}
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _atomic_text(path: str, text: str) -> None:
-    tmp = f"{path}.tmp-{time.time_ns()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.chmod(tmp, 0o600)  # the providers draft holds API keys
-    os.replace(tmp, path)
+    profile = _profile_of(config_path)
+    data = db.get_pref(config_path, profile, "ui", None)
+    if data is None:
+        legacy = os.path.join(_legacy_dir(config_path), "config.ui.json")
+        try:
+            with open(legacy, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                data = {}
+            db.set_pref(config_path, profile, "ui", data)
+            _unlink(legacy)
+        except Exception:
+            data = {}
+    return data if isinstance(data, dict) else {}
 
 
 async def config_load(request: Request) -> JSONResponse:
@@ -247,12 +248,22 @@ async def provider_models(request: Request):
     })
 
 
-def _backup(path: str) -> str | None:
-    if not os.path.exists(path):
+def _backup(config_path: str) -> str | None:
+    import sqlite3
+
+    source = db.db_path(config_path)
+    if not os.path.exists(source):
         return None
-    backup = f"{path}.backup-{time.strftime('%Y%m%d-%H%M%S')}"
-    shutil.copy2(path, backup)
-    for old in sorted(glob.glob(f"{path}.backup-*"))[:-BACKUP_KEEP]:
+    backup = f"{source}.backup-{time.strftime('%Y%m%d-%H%M%S-%f')}"
+    src = sqlite3.connect(source)
+    dst = sqlite3.connect(backup)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    os.chmod(backup, 0o600)
+    for old in sorted(glob.glob(f"{source}.backup-*"))[:-BACKUP_KEEP]:
         try:
             os.remove(old)
         except OSError:
@@ -301,12 +312,12 @@ async def draft_save(request: Request):
         return _fail("'providers' must be a JSON object")
     if routes is not None and not isinstance(routes, list):
         return _fail("'routes' must be a JSON array")
-    providers_path, routes_path = _draft_paths(path)
+    profile = _profile_of(path)
     try:
         if providers is not None:
-            _atomic_text(providers_path, json.dumps(providers, ensure_ascii=False, indent=2))
+            db.set_draft(path, profile, "providers", providers)
         if routes is not None:
-            _atomic_text(routes_path, yaml.safe_dump(routes, allow_unicode=True, sort_keys=False))
+            db.set_draft(path, profile, "routes", routes)
     except Exception as exc:
         return _fail(f"failed to write draft: {exc}", 500)
     return JSONResponse({"ok": True})
@@ -328,12 +339,12 @@ async def draft_apply(request: Request):
     if err:
         return err
 
-    providers_path, routes_path = _draft_paths(path)
+    profile = _profile_of(path)
     try:
         if providers is not None:
-            _atomic_text(providers_path, json.dumps(providers, ensure_ascii=False, indent=2))
+            db.set_draft(path, profile, "providers", providers)
         if routes is not None:
-            _atomic_text(routes_path, yaml.safe_dump(routes, allow_unicode=True, sort_keys=False))
+            db.set_draft(path, profile, "routes", routes)
         data = read_raw_config(path)
     except Exception as exc:
         return _fail(f"failed to read config: {exc}", 500)
@@ -343,25 +354,20 @@ async def draft_apply(request: Request):
         data["routes"] = routes
     data["config_version"] = CURRENT_CONFIG_VERSION
 
-    tmp = f"{path}.tmp-{time.time_ns()}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            yaml.safe_dump(data, f, allow_unicode=True, sort_keys=False, default_flow_style=False)
-        load_config(tmp)
+        parse_config_raw(data, path)
     except Exception as exc:
-        _unlink(tmp)
         return _fail(f"config rejected: {exc}", 400)
 
     try:
         backup = _backup(path)
-        os.replace(tmp, path)
+        db.save_raw(path, data)
     except Exception as exc:
-        _unlink(tmp)
         return _fail(f"failed to write config: {exc}", 500)
     if providers is not None:
-        _unlink(providers_path)
+        db.delete_draft(path, profile, "providers")
     if routes is not None:
-        _unlink(routes_path)
+        db.delete_draft(path, profile, "routes")
     return JSONResponse({"ok": True, "backup": os.path.basename(backup) if backup else None})
 
 
@@ -377,6 +383,62 @@ async def draft_discard(request: Request):
         return _fail("scope must be 'all', 'providers' or 'routes'")
     _remove_draft(path, scope)
     return JSONResponse({"ok": True})
+
+
+async def client_keys_list(request: Request) -> JSONResponse:
+    path = _config_path(request)
+    if not path:
+        return _fail("server was started without a config path", 500)
+    try:
+        raw = read_raw_config(path)
+    except Exception as exc:
+        return _fail(f"failed to read config: {exc}", 500)
+    entries = raw.get("client_keys") or []
+    if not isinstance(entries, list):
+        entries = []
+    keys = []
+    for item in entries:
+        if isinstance(item, str):
+            keys.append({"key": item})
+        elif isinstance(item, dict):
+            keys.append({k: item[k] for k in ("key", "name", "models", "targets") if k in item})
+    return JSONResponse({
+        "ok": True,
+        "profile": getattr(request.app.state, "profile", "default"),
+        "path": os.path.abspath(db.db_path(path)),
+        "client_keys": keys,
+    })
+
+
+async def client_keys_save(request: Request) -> JSONResponse:
+    path = _config_path(request)
+    if not path:
+        return _fail("server was started without a config path", 500)
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict) or not isinstance(body.get("client_keys"), list):
+        return _fail("'client_keys' must be a JSON array")
+    try:
+        data = read_raw_config(path)
+    except Exception as exc:
+        return _fail(f"failed to read config: {exc}", 500)
+    if body["client_keys"]:
+        data["client_keys"] = body["client_keys"]
+    else:
+        data.pop("client_keys", None)
+    data["config_version"] = CURRENT_CONFIG_VERSION
+
+    try:
+        parse_config_raw(data, path)
+    except Exception as exc:
+        return _fail(f"config rejected: {exc}", 400)
+    try:
+        backup = _backup(path)
+        db.save_raw(path, data)
+    except Exception as exc:
+        return _fail(f"failed to write config: {exc}", 500)
+    return JSONResponse({"ok": True, "backup": os.path.basename(backup) if backup else None})
 
 
 def _color_pref(value: object) -> dict | None:
@@ -470,7 +532,7 @@ async def ui_save(request: Request):
             return _fail("'canvas' must be {'routes': [...], 'models': [...]} with numeric x/y")
         ui["canvas"] = canvas
     try:
-        _atomic_text(_ui_path(path), json.dumps(ui, ensure_ascii=False, indent=2))
+        db.set_pref(path, _profile_of(path), "ui", ui)
     except Exception as exc:
         return _fail(f"failed to save ui preferences: {exc}", 500)
     return JSONResponse({"ok": True, "ui": ui})
@@ -483,7 +545,11 @@ async def stats_snapshot(request: Request):
     config = getattr(request.app.state, "config", None)
     patterns = [r.pattern.pattern for r in getattr(config, "routes", [])]
     profile = getattr(request.app.state, "profile", "default")
-    return JSONResponse({"ok": True, "routes": stats.snapshot(profile, patterns)})
+    return JSONResponse({
+        "ok": True,
+        "routes": stats.snapshot(profile, patterns),
+        "keys": stats.key_totals(profile),
+    })
 
 
 async def stats_clear(request: Request):
@@ -585,7 +651,7 @@ async def profiles_delete(request: Request):
         return _fail("server was started without a config path", 500)
     if name not in list_profiles(base):
         return _fail(f"unknown profile {name!r}")
-    _unlink(profile_path(base, name))
+    db.delete_profile(base, name)
     if getattr(request.app.state, "profile", None) == name:
         set_active(base, None)
         err = _reload_effective(request)
@@ -610,10 +676,7 @@ async def profiles_export(request: Request):
         return _fail("server was started without a config path", 500)
     try:
         if name == "default":
-            path = _config_path(request)
-            if not path:
-                return _fail("server was started without a config path", 500)
-            raw = read_raw_config(path)
+            raw = read_raw_config(base)
         else:
             if name not in list_profiles(base):
                 return _fail(f"unknown profile {name!r}")
@@ -673,15 +736,10 @@ async def profiles_import(request: Request):
         return _fail("server was started without a config path", 500)
     if name in list_profiles(base):
         return _fail(f"profile {name!r} already exists")
-    tmp = f"{base}.tmp-{time.time_ns()}"
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
-        load_config(tmp)
+        parse_config_raw(payload, name)
     except Exception as exc:
         return _fail(f"config rejected: {exc}", 400)
-    finally:
-        _unlink(tmp)
     save_profile(base, name, payload)
     return JSONResponse({"ok": True, "name": name})
 
@@ -698,7 +756,7 @@ INDEX_HTML = """<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>flexgate 配置</title>
+<title>flexgate 配置 v{{FLEXGATE_VERSION}}</title>
 <style>
 :root{--bg:#f6f7f9;--card:#fff;--fg:#1f2328;--dim:#6b7280;--line:#e5e7eb;
 --accent:#2563eb;--ok:#0f9d58;--bad:#d93025;--off:#fdecea;--chip:#eef2ff;
@@ -712,8 +770,10 @@ background:var(--bg);color:var(--fg)}
 header{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:12px;
 padding:12px 20px;background:var(--card);border-bottom:1px solid var(--line)}
 header h1{font-size:16px;margin:0;font-weight:600}
+header h1 .version{font-size:12px;font-weight:400;color:var(--dim);margin-left:6px}
 .profile-bar{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;color:var(--dim)}
 .profile-bar select{font-size:12px;padding:3px 6px;max-width:180px}
+.profile-bar button{font-size:12px;padding:3px 8px}
 #status{margin-left:auto;text-align:right}
 main{padding:12px 16px 16px;width:100%}
 button{font:inherit;padding:6px 12px;border:1px solid var(--line);border-radius:8px;
@@ -789,6 +849,25 @@ dialog .field{display:flex;gap:8px;align-items:center;margin-top:14px}
 #app-dialog{width:min(420px,92vw)}
 #app-dialog-msg{white-space:pre-wrap;line-height:1.6;font-size:13px}
 dialog input[type=text],dialog select{width:100%}
+#client-keys-dialog{width:min(600px,94vw)}
+.ck-context{display:grid;gap:3px;padding:10px 12px;margin-bottom:12px;border:1px solid var(--line);
+border-radius:10px;background:var(--chip);font-size:12px;line-height:1.5}
+.ck-context code{word-break:break-all}
+.ck-addrow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center}
+.ck-addrow input{width:100%;min-width:0}
+.ck-addrow button{white-space:nowrap}
+.ck-table-wrap{margin-top:14px;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.ck-table{width:100%;border-collapse:collapse;table-layout:fixed}
+.ck-table th{font-size:11px;font-weight:600;color:var(--dim);text-align:left;padding:8px 10px;
+background:var(--chip);border-bottom:1px solid var(--line)}
+.ck-table th:last-child,.ck-table td:last-child{width:72px;text-align:right}
+.ck-table td{padding:8px 10px;border-top:1px solid var(--line);vertical-align:middle;font-size:13px}
+.ck-table tbody tr:first-child td{border-top:none}
+.ck-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
+.ck-keycell{display:flex;align-items:center;gap:8px;min-width:0}
+.ck-mask{font-family:ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.05em}
+.ck-empty{text-align:center;color:var(--dim);padding:18px 10px;font-size:12px}
+.ck-table td button{padding:3px 9px;font-size:12px}
 .frow{display:flex;gap:8px;margin-top:16px;justify-content:flex-end}
 .cv-wrap{display:flex;gap:0;height:calc(100vh - 100px);min-height:520px}
 #palette{width:230px;flex:none;background:var(--card);border:1px solid var(--line);
@@ -924,9 +1003,10 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
 </head>
 <body>
 <header>
-  <h1>flexgate 配置</h1>
+  <h1>flexgate 配置 <span class="version">v{{FLEXGATE_VERSION}}</span></h1>
   <span id="status"></span>
   <div class="profile-bar">
+    <button id="client-keys-open" type="button" title="管理当前 profile 的客户端 API key">客户端 API key</button>
     <label for="profile-select">Profile</label>
     <select id="profile-select" title="切换 profile（整套 providers/路由，含 API key）"></select>
     <button id="profile-new" type="button" title="把当前配置复制成新 profile 并切换">新建</button>
@@ -1006,6 +1086,27 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
   <div class="frow">
     <button id="pd-cancel" type="button">取消</button>
     <button id="pd-ok" type="button" class="primary">确定</button>
+  </div>
+</dialog>
+
+<dialog id="client-keys-dialog">
+  <h3>客户端 API key</h3>
+  <div class="ck-context">
+    <div>当前 Profile：<b id="ck-profile">-</b></div>
+    <div>对应数据库：<code id="ck-path">-</code></div>
+  </div>
+  <div class="ck-addrow">
+    <input id="ck-name" type="text" placeholder="输入名称，例如 alice" spellcheck="false" autocomplete="off">
+    <button id="ck-add" type="button" class="primary">添加 key</button>
+  </div>
+  <div class="ck-table-wrap">
+    <table class="ck-table">
+      <thead><tr><th>名称</th><th>API Key</th><th></th></tr></thead>
+      <tbody id="ck-list"></tbody>
+    </table>
+  </div>
+  <div class="frow">
+    <button id="ck-close" type="button">关闭</button>
   </div>
 </dialog>
 
@@ -1476,6 +1577,12 @@ function statsChart(d){
   return `<div class="stat-chart"><div class="stat-yaxis"><span>${fmtTokens(maxRaw)}</span><span>0</span></div><div class="stat-plot">${cols}</div></div>` +
     (legend ? `<div class="stat-legend">${legend}</div>` : '');
 }
+function statsKeyLines(rows){
+  if (!rows || !rows.length) return '';
+  return `<div class="dim" style="font-size:12px;margin:4px 0 8px">` + rows.map(k =>
+    `${esc(k.key)} · ${k.requests} 次 · ${fmtTokens(k.input_tokens + k.output_tokens)} tokens（in ${fmtTokens(k.input_tokens)} / out ${fmtTokens(k.output_tokens)}）`
+  ).join('<br>') + `</div>`;
+}
 function renderStatsDialog(){
   const mode = state.statsMode;
   if (!mode) return;
@@ -1488,9 +1595,13 @@ function renderStatsDialog(){
     const s = state.stats[pat];
     const d = s && s[mode.period];
     if (!d) return '';
-    return `<div class="stats-block"><div class="stats-pat">${esc(pat)} <span class="dim">· ${d.requests} 次 · ${fmtTokens(d.input_tokens + d.output_tokens)} tokens（in ${fmtTokens(d.input_tokens)} / out ${fmtTokens(d.output_tokens)}）</span></div>${statsChart(d)}</div>`;
+    return `<div class="stats-block"><div class="stats-pat">${esc(pat)} <span class="dim">· ${d.requests} 次 · ${fmtTokens(d.input_tokens + d.output_tokens)} tokens（in ${fmtTokens(d.input_tokens)} / out ${fmtTokens(d.output_tokens)}）</span></div>${statsChart(d)}${statsKeyLines(d.keys)}</div>`;
   }).join('');
-  $('#stats-body').innerHTML = html || '<div class="dim">暂无统计数据</div>';
+  const keyRows = mode.pattern === null ? ((state.statsKeys || {})[mode.period] || []) : [];
+  const keyBlock = keyRows.length
+    ? `<div class="stats-block"><div class="stats-pat">按 API key 合计</div>${statsKeyLines(keyRows)}</div>`
+    : '';
+  $('#stats-body').innerHTML = (keyBlock + html) || '<div class="dim">暂无统计数据</div>';
   $('#stats-tip').hidden = true;
 }
 function openStats(pattern){
@@ -1502,6 +1613,7 @@ function openStats(pattern){
 async function loadStats(){
   const r = await api('/config/api/stats');
   state.stats = (r && r.ok && r.routes) || {};
+  state.statsKeys = (r && r.ok && r.keys) || {};
 }
 async function clearStats(){
   if (!(await uiConfirm('清空全部路由的统计数据？（不可恢复）', {title:'清空统计', okText:'清空', danger:true}))) return;
@@ -2434,6 +2546,116 @@ $('#profile-delete').onclick = async () => {
   if (r.active === 'default') location.reload();
   else await loadProfiles();
 };
+
+/* ---------- client keys ---------- */
+let ckList = [];
+function genClientKey(){
+  const b = new Uint8Array(24);
+  crypto.getRandomValues(b);
+  let s = '';
+  for (const x of b) s += String.fromCharCode(x);
+  return 'fg-' + btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+}
+function maskClientKey(k){
+  return String(k || '').startsWith('fg-') ? 'fg-••••••••' : '••••••••';
+}
+async function copyToClipboard(text){
+  try {
+    if (navigator.clipboard && window.isSecureContext){
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) {}
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus(); ta.select();
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) {}
+  ta.remove();
+  return ok;
+}
+function renderClientKeys(){
+  const box = $('#ck-list');
+  box.innerHTML = '';
+  if (!ckList.length){
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 3; td.className = 'ck-empty'; td.textContent = '还没有 API key';
+    tr.appendChild(td); box.appendChild(tr);
+    return;
+  }
+  ckList.forEach((k, i) => {
+    const tr = document.createElement('tr');
+    const name = document.createElement('td'); name.className = 'ck-name';
+    name.textContent = k.name || '(未命名)';
+    const key = document.createElement('td');
+    const keyWrap = document.createElement('div'); keyWrap.className = 'ck-keycell';
+    const maskEl = document.createElement('span'); maskEl.className = 'ck-mask';
+    maskEl.textContent = maskClientKey(k.key);
+    const copy = document.createElement('button');
+    copy.type = 'button'; copy.className = 'tiny'; copy.textContent = '复制';
+    copy.onclick = async () => {
+      const ok = await copyToClipboard(k.key);
+      if (ok){
+        copy.textContent = '已复制';
+        setTimeout(() => { if (copy.isConnected) copy.textContent = '复制'; }, 1200);
+      } else {
+        await uiAlert('复制失败，请重试');
+      }
+    };
+    keyWrap.append(maskEl, copy);
+    key.appendChild(keyWrap);
+    const action = document.createElement('td');
+    const del = document.createElement('button');
+    del.type = 'button'; del.className = 'danger'; del.textContent = '删除';
+    del.onclick = () => removeClientKey(i);
+    action.appendChild(del);
+    tr.append(name, key, action);
+    box.appendChild(tr);
+  });
+}
+async function loadClientKeys(){
+  const r = await api('/config/api/client-keys');
+  if (!r.ok){ await uiAlert('加载失败：' + (r.error || '')); return; }
+  ckList = r.client_keys || [];
+  $('#ck-profile').textContent = r.profile || 'default';
+  $('#ck-path').textContent = r.path || '';
+  renderClientKeys();
+}
+async function saveClientKeys(next){
+  const r = await api('/config/api/client-keys', {client_keys: next});
+  if (!r.ok){ await uiAlert('保存失败：' + (r.error || '')); return false; }
+  ckList = next;
+  renderClientKeys();
+  showStatus('客户端 API key 已更新' + (r.backup ? '，备份 ' + r.backup : '') + '，约 2 秒后自动生效');
+  return true;
+}
+async function removeClientKey(i){
+  const k = ckList[i];
+  if (!(await uiConfirm(`删除客户端 key “${k.name || '(未命名)'}”？`, {title:'删除客户端 key', okText:'删除', danger:true}))) return;
+  await saveClientKeys(ckList.filter((_, j) => j !== i));
+}
+async function addClientKey(){
+  const name = $('#ck-name').value.trim();
+  if (!name){ await uiAlert('请输入名称'); $('#ck-name').focus(); return; }
+  if (ckList.some(k => k.name === name)){ await uiAlert('同名 API key 已存在'); $('#ck-name').focus(); return; }
+  if (await saveClientKeys(ckList.concat([{key: genClientKey(), name}]))){
+    $('#ck-name').value = '';
+    $('#ck-name').focus();
+  }
+}
+$('#client-keys-open').onclick = async () => {
+  ckList = [];
+  await loadClientKeys();
+  $('#client-keys-dialog').showModal();
+};
+$('#ck-close').onclick = () => $('#client-keys-dialog').close();
+$('#ck-add').onclick = addClientKey;
+$('#ck-name').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter'){ e.preventDefault(); addClientKey(); }
+});
 
 /* ---------- boot ---------- */
 (async function boot(){

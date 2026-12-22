@@ -110,7 +110,8 @@ OpenAI-style client → POST /v1/images/generations
 | `responses.py` | Responses ⇄ Anthropic translation for `POST /v1/responses` on Anthropic-wire providers: `responses_request_to_anthropic` (input items → messages, instructions → system, tools/tool_choice/max_output_tokens, temperature clamp), `anthropic_to_responses` (text/thinking/tool_use → message/reasoning/function_call items, usage incl. cache tokens, `max_tokens` → `incomplete`), `StreamTranslator` (Anthropic SSE → Responses SSE with continuous `sequence_number` and a guaranteed terminal event), `translate_response` (wraps the proxied Starlette response) |
 | `server.py` | Starlette app creation, `POST /v1/messages` + `POST /v1/responses` (Codex: passthrough for `wire: responses` providers, `responses.py` translation for every other provider) + `POST /v1/images/{generations,edits}` endpoints, `SIGUSR1` lifespan reload |
 | `images.py` | OpenAI Images API → MiniMax `/v1/image_generation` translation (`image-01`, size→width/height clamped to 512–2048 mult of 8, `data.image_base64[]`→`data[].b64_json`); edits endpoint returns 501; unknown image model names get 501 `model_not_supported` |
-| `profile.py` | Named profiles: `profiles/` dir + `active` marker beside the base config — `default` is virtual (the main config.yaml itself, never copied); named profiles are full config YAML files (0600). Switching only writes/removes the marker: the running gateway re-resolves it on the watcher tick / SIGUSR1 (hot) and `flexgate run` resolves it at startup (survives restarts). Export/import: single binary `.flexgate-profile` (`FGPROF1` magic + scrypt + AES-GCM, shared password) or plain YAML; the config UI header dropdown switches/creates/imports/exports/deletes |
+| `db.py` | Central `flexgate.db` next to the base config (0600): encrypted profile config blobs (AES-256-GCM), prefs, drafts, kv caches, stats events; master key from `FLEXGATE_MASTER_KEY` or `flexgate.key` (0600). Legacy YAML/profiles, plaintext backups, draft/UI/cache files and `config.stats.db` are imported automatically and removed after successful migration |
+| `profile.py` | Named profiles stored in the system database (`profiles` table + active marker in `meta`) — encryption covers provider/client API keys. Legacy `profiles/*.yaml` import transparently. Export/import: single binary `.flexgate-profile` (`FGPROF1` magic + scrypt + AES-GCM, shared password) or plain YAML; the config UI header dropdown switches/creates/imports/exports/deletes |
 | `fallback.py` | Catch-all route: merged Anthropic/OpenAI-shaped JSON errors for every unserved path — 404 `route_not_found` (lists valid routes), 405 `method_not_allowed`, 501 `endpoint_not_supported` per recognized API family with an actionable reason |
 | `main.py` | Thin bootstrap: load config → create app → run uvicorn |
 | `service.py` | Authoritative systemd user-service install/start/stop/restart/reload/status and legacy PID migration |
@@ -134,7 +135,7 @@ OpenAI-style client → POST /v1/images/generations
 - **Usage dedupe** (`usage.py`): a key listed under several providers (e.g. `zai-responses` sharing keys with `zhipu`) is queried once and reported under one owner — adapter-capable beats probe-only, anthropic wire beats responses wire, then config order. Non-owning providers whose keys are all duplicates are left out of the terminal output; `--json` still exposes the mapping as `usage.duplicates`.
 - **Schedule-based overrides**: Optional time windows (e.g. 22:00-06:00) override default routes. Overnight wrap is supported.
 - **Service-first lifecycle**: `flexgate.service` is the sole persistent runtime. systemd owns restart, boot startup, logs, and process state.
-- **Profiles** (`profile.py`): switching never rewrites `config.yaml` — the pointer is a separate `profiles/active` marker file. Stats are scoped per profile (events table `profile` column, one shared `config.stats.db`). CLI `status`/`usage` always read the main config.
+- **Profiles** (`profile.py`): switching updates the active marker in `flexgate.db` meta; stats are scoped per profile (events table `profile` column in the same DB). CLI `status`/`usage` always read the `default` profile.
 - **Hot config reload**: `flexgate service reload` sends `SIGUSR1` for routing-only changes and restarts when the applied config path or endpoint changed. Same-port host changes require an explicit stop/start.
 - **Conflict prevention**: Service startup removes stale legacy PID files, stops verified legacy Flexgate daemons, validates the configured port, and rejects temporary config paths.
 - **Tier patterns** in `config.py`: `opus`, `sonnet`, `haiku` map to regex patterns for CLI shorthand (`config set sonnet ...`).
@@ -145,7 +146,7 @@ OpenAI-style client → POST /v1/images/generations
 
 ### Config location
 
-Config lives at `~/.flexgate/config.yaml` (override with `FLEXGATE_CONFIG`).
+Runtime config lives encrypted in `~/.flexgate/flexgate.db` (located beside the base config path from `FLEXGATE_CONFIG` / default `~/.flexgate/config.yaml`); legacy YAML is imported automatically and cleaned up once saved to the DB. The DB/key files are runtime-only (gitignored).
 `flexgate sync` needs no flexgate-side setup — connection details come from
 the shared confsync credentials written by `confsync login --server <url>`
 (`~/.confsync/credentials.json`). The whole config.yaml is synced as one
