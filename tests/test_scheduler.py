@@ -4,6 +4,7 @@ import os
 import re
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -1058,6 +1059,82 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plan2.candidates[0].binding, ("minimax", "deepseek-flash", 2))
         self.assertIn("pool-weak", plan2.reason)
         self.assertNotIn("yield", plan2.reason)
+
+
+class BalancedModeTests(unittest.TestCase):
+    def _targets(self):
+        provs = {
+            n: ProviderConfig(n, f"https://{n}.example", [ApiKey(f"k-{n}")], [f"m-{n}"])
+            for n in ("a", "b", "c", "d")
+        }
+        return [
+            (provs["a"], "m-a", 40.0),
+            (provs["b"], "m-b", 30.0),
+            (provs["c"], "m-c", 20.0),
+            (provs["d"], "m-d", 10.0),
+        ]
+
+    def _record(self, sched, tokens_by_name, now):
+        for name, tokens in tokens_by_name.items():
+            sched._record_usage(
+                (name, f"m-{name}"),
+                UsageObservation(input_tokens=tokens, seen=True),
+                now,
+            )
+
+    def test_zero_usage_picks_highest_base_weight(self):
+        sched = QuotaScheduler(clock_wall=FakeClock(1_800_000_000.0))
+        scores = sched.auto_target_scores(self._targets())
+        self.assertEqual(max(scores, key=scores.get), ("a", "m-a"))
+
+    def test_usage_complement_beats_higher_base_weight(self):
+        wall = FakeClock(1_800_000_000.0)
+        sched = QuotaScheduler(clock_wall=wall)
+        # A=1.5M, B=1.0M, C=100K, D=100K -> C overtakes B and A.
+        self._record(sched, {"a": 1_500_000, "b": 1_000_000, "c": 100_000, "d": 100_000}, wall())
+        scores = sched.auto_target_scores(self._targets())
+        self.assertEqual(max(scores, key=scores.get), ("c", "m-c"))
+
+    def test_usage_window_expires(self):
+        wall = FakeClock(1_800_000_000.0)
+        sched = QuotaScheduler(clock_wall=wall)
+        self._record(sched, {"a": 2_000_000}, wall())
+        scores = sched.auto_target_scores(self._targets())
+        self.assertEqual(min(scores, key=scores.get), ("a", "m-a"))
+        wall.t += 5 * 3600.0 + 1.0
+        scores = sched.auto_target_scores(self._targets())
+        self.assertEqual(max(scores, key=scores.get), ("a", "m-a"))
+
+    def test_pool_success_records_token_usage(self):
+        prov = ProviderConfig("p", "https://p.example", [ApiKey("k")])
+        wall = FakeClock(1_800_000_000.0)
+        sched = QuotaScheduler(clock_wall=wall)
+        cand = SimpleNamespace(provider=prov, model="m", binding=("p", "m", 0))
+        plan = SimpleNamespace(scope="pool:x", prefix_hashes=())
+        sched.record_pool_success(
+            SchedulingConfig(enabled=True), plan, cand,
+            UsageObservation(input_tokens=100, output_tokens=50, seen=True),
+        )
+        self.assertEqual(sched._window_usage(("p", "m"), wall()), 150.0)
+        self.assertEqual(sched.usage_snapshot(), {"p::m": 150.0})
+        self.assertEqual(sched.last_activity_snapshot(), {"p::m": wall()})
+
+
+class StrategyMigrationTests(unittest.TestCase):
+    def test_migrate_11_to_12_drops_random_strategy(self):
+        data = {
+            "config_version": 11,
+            "providers": {},
+            "routes": [
+                {"pattern": "^a", "provider": "p", "strategy": "random"},
+                {"pattern": "^b", "provider": "p", "strategy": "failover"},
+            ],
+            "schedule": [{"routes": [{"pattern": "^c", "provider": "p", "strategy": "random"}]}],
+        }
+        migrated, _ = migrate_data(data)
+        self.assertNotIn("strategy", migrated["routes"][0])
+        self.assertEqual(migrated["routes"][1]["strategy"], "failover")
+        self.assertNotIn("strategy", migrated["schedule"][0]["routes"][0])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import json
 import logging
-import random
 
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
@@ -113,16 +112,15 @@ def _pool_candidate_available(scheduler, sched_cfg, cand) -> bool:
 
 def _strategy_order(scheduler, sched_cfg, candidates, route, targets, *, advance):
     """Order usable candidates per ``route.strategy``; unusable ones go last."""
-    if route.strategy == "auto" or len(candidates) < 2:
-        return list(candidates)
     usable: list = []
     tail: list = []
     for cand in candidates:
         (usable if _pool_candidate_available(scheduler, sched_cfg, cand) else tail).append(cand)
     if len(usable) < 2:
         return usable + tail
-    if route.strategy == "random":
-        random.shuffle(usable)
+    if route.strategy == "auto":
+        scores = scheduler.auto_target_scores(targets)
+        usable.sort(key=lambda c: -scores.get((c.provider.name, c.model), 0.0))
     elif route.strategy == "failover":
         order = {(p.name, m): i for i, (p, m, _w) in enumerate(targets)}
         usable.sort(key=lambda c: order.get((c.provider.name, c.model), len(order)))

@@ -221,6 +221,7 @@ async def config_load(request: Request) -> JSONResponse:
         raw["providers"] = providers
     if routes is not None:
         raw["routes"] = routes
+    scheduler = getattr(request.app.state, "scheduler", None)
     return JSONResponse({
         "ok": True,
         "config": raw,
@@ -229,6 +230,8 @@ async def config_load(request: Request) -> JSONResponse:
         "drafts": {"providers": providers is not None, "routes": routes is not None},
         "current_version": CURRENT_CONFIG_VERSION,
         "ui": _read_ui(path),
+        "auto_usage": scheduler.usage_snapshot() if scheduler is not None else {},
+        "auto_last": scheduler.last_activity_snapshot() if scheduler is not None else {},
     })
 
 
@@ -1060,6 +1063,10 @@ position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair
 .mprov{display:flex;align-items:center;gap:6px;margin-top:4px;min-width:0}
 .mprov-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--dim)}
 .mord{font-size:11px;color:var(--dim);white-space:nowrap;flex:none}
+.mweight{display:flex;align-items:center;gap:6px;margin-top:4px;font-size:11px;color:var(--dim)}
+.mweight input{width:72px;font-size:12px;padding:2px 4px}
+.mlast{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap}
+.mnext{font-size:11px;color:var(--ok);font-weight:600;white-space:nowrap}
 .mprov .sw{min-width:0;flex:none;margin-left:auto}
 .ord-btns{display:inline-flex;gap:3px;flex:none}
 .ord-btn{width:21px;height:21px;padding:0;border-radius:6px;font-size:12px;font-weight:700;line-height:19px;
@@ -1278,7 +1285,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
     <p><b>1. 首次建立会话</b>：没有会话绑定记录时，按所选策略从当前可用目标里选一个；请求成功后，把会话绑定到这个 provider/model/key。</p>
     <p><b>2. 正常后续请求</b>：固定走绑定目标，不管策略是什么，也不因为“剩余额度变低”就提前切走；只要还能用就一直用。</p>
     <p><b>3. 目标不可用时切换</b>：触发条件包括 5 小时/周/月限额耗尽、冷却中、目标被禁用、绑定目标请求失败且 fallback 成功。此时把这次切换当成“重新选一次”，仍然用原策略从剩余可用目标中选择：</p>
-    <p style="margin-left:18px">· <b>auto</b>：按配额评分选<br>· <b>failover</b>：按你排的顺序选第一个可用（卡片上的顺序 #1、#2…，用 ↑↓ 调整）<br>· <b>round_robin</b>：继续轮到一个可用目标<br>· <b>random</b>：从可用目标里随机选</p>
+    <p style="margin-left:18px">· <b>auto</b>（均衡模式）：按模型卡片上设置的基础权重和近期用量均衡选择，用量越高权重越低<br>· <b>failover</b>（第一可用优先）：按你排的顺序选第一个可用（卡片上的顺序 #1、#2…，用 ↑↓ 调整），只有它不可用或本次请求失败时才往后 fallback<br>· <b>round_robin</b>（轮询模式）：新会话继续轮到一个可用目标</p>
     <p><b>4. 切换后固定到新目标</b>：不再因为旧目标恢复就自动跳回去，否则会话会来回抖、缓存全废。只有新目标也再次不可用时才再切一次。</p>
     <p><b>5. 全都不可用</b>：直接报错，不随便乱选。</p>
     <p><b>6. 切换后的第一轮</b>：新目标没有之前的缓存，需要完整 prefill 一次；从下一轮开始重新积累并命中它自己的缓存。这是无法避免的代价，但会话固定在新目标后就能稳定下来。</p>
@@ -1294,7 +1301,8 @@ const state = {raw: null, providers: [], graph: {routes: [], models: []},
   view: {pan: {x: 20, y: 20}, zoom: 1}, linkingRouteId: null, results: {}, testing: new Set(),
   testingModels: new Set(), epResults: {}, epTesting: new Set(), routeTesting: new Set(),
   autoLaid: true, dirtyProviders: false, dirtyRoutes: false,
-  pendingProviders: false, pendingRoutes: false, globalTesting: false, stats: {}, statsMode: null};
+  pendingProviders: false, pendingRoutes: false, globalTesting: false, stats: {}, statsMode: null,
+  autoUsage: {}, autoLast: {}};
 let idSeq = 0;
 function nextId(prefix){ return prefix + (++idSeq); }
 
@@ -1441,11 +1449,12 @@ function normalize(){
     g.routes.push({id: rid, pattern: r.pattern || '', strategy: r.strategy || 'auto',
                    _orig: r, _single: !isPool, x: 40, y: 30});
     const targets = isPool
-      ? r.targets.map(t => ({provider: t.provider, model: t.model || '', disabled: !!t.disabled}))
-      : [{provider: r.provider, model: r.model || '', disabled: false}];
+      ? r.targets.map(t => ({provider: t.provider, model: t.model || '', disabled: !!t.disabled,
+                             weight: Number.isFinite(Number(t.weight)) && Number(t.weight) > 0 ? Number(t.weight) : 10}))
+      : [{provider: r.provider, model: r.model || '', disabled: false, weight: 10}];
     targets.forEach(t => {
       g.models.push({id: nextId('m'), provider: t.provider, model: t.model,
-                     disabled: t.disabled, routeId: rid, x: 360, y: 30});
+                     disabled: t.disabled, weight: t.weight, routeId: rid, x: 360, y: 30});
     });
   });
   state.graph = g;
@@ -1529,8 +1538,34 @@ function providerRefs(name){
   return [...pats];
 }
 function strategyOptions(cur){
-  return [['auto','自动（配额优先）'],['round_robin','轮询'],['failover','顺序'],['random','随机']]
+  return [['auto','均衡模式'],['round_robin','轮询模式'],['failover','第一可用优先']]
     .map(([v,l]) => `<option value="${v}"${v === cur ? ' selected' : ''}>${l}</option>`).join('');
+}
+function hhmm(ts){
+  const d = new Date(ts * 1000);
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+}
+function autoPick(routeId){
+  const ms = state.graph.models.filter(m => m.routeId === routeId && !m.disabled);
+  if (ms.length < 2) return null;
+  const weights = ms.map(m => (Number.isFinite(m.weight) && m.weight > 0) ? m.weight : 1);
+  const baseSum = weights.reduce((a, b) => a + b, 0);
+  const usage = ms.map(m => Number(state.autoUsage[modelKey(m.provider, m.model)]) || 0);
+  const total = usage.reduce((a, b) => a + b, 0);
+  let comps;
+  if (total > 0){
+    comps = usage.map(u => 1 - u / total);
+    const csum = comps.reduce((a, b) => a + b, 0) || 1;
+    comps = comps.map(c => c / csum);
+  } else {
+    comps = ms.map(() => 1);
+  }
+  let best = 0, bestScore = -1;
+  for (let i = 0; i < ms.length; i++){
+    const s = (weights[i] / baseSum) * comps[i];
+    if (s > bestScore){ bestScore = s; best = i; }
+  }
+  return ms[best].id;
 }
 function renderPalette(){
   const el = $('#palette-list');
@@ -1638,6 +1673,9 @@ function renderRoutes(){
     const hasRoute = linked && state.graph.routes.some(r => r.id === m.routeId);
     const sibs = hasRoute ? state.graph.models.filter(x => x.routeId === m.routeId) : [];
     const order = hasRoute ? sibs.indexOf(m) + 1 : 0;
+    const route = hasRoute ? state.graph.routes.find(x => x.id === m.routeId) : null;
+    const showWeight = !!(route && route.strategy === 'auto' && (sibs.length > 1 || !route._single));
+    const nextPick = showWeight ? autoPick(m.routeId) : null;
     const res = state.epResults[m.id];
     const testing = state.epTesting.has(m.id);
     const upText = testing ? '上游测试：测试中…' : (res ? '上游测试：' + (res.upOk ? '✅ 可用' : '❌ ' + (res.upMsg || res.message || '')) : '上游测试：未测试');
@@ -1661,6 +1699,7 @@ function renderRoutes(){
         ${hasRoute ? `<span class="mord">顺序 #${order}</span>` : ''}
         <label class="sw" title="连通 / 断线"><input type="checkbox" class="ten" data-id="${m.id}"${m.disabled ? '' : ' checked'}${hasRoute ? '' : ' disabled'}><span>${m.disabled ? '断线' : '连通'}</span></label>
       </div>
+      ${showWeight ? `<div class="mweight"><span>基础权重</span><input class="nweight" data-id="${m.id}" type="number" min="0" step="any" value="${m.weight}" title="均衡模式下的基础权重，越大越优先">${state.autoLast[modelKey(m.provider, m.model)] ? `<span class="mlast" title="最后一次访问时间">${hhmm(state.autoLast[modelKey(m.provider, m.model)])}</span>` : ''}${nextPick === m.id ? '<span class="mnext" title="按当前基础权重和近期用量，下一个新会话会选中它">下一次命中</span>' : ''}</div>` : ''}
     </div>`;
   }).join('');
   $('#nodes').innerHTML = routeHtml + modelHtml;
@@ -1795,6 +1834,13 @@ document.addEventListener('input', e => {
       else delete v._orig.favor_name;
       scheduleDraft('routes');
     }
+  } else if (t.classList.contains('nweight')){
+    const m = state.graph.models.find(x => x.id === t.dataset.id);
+    const w = parseFloat(t.value);
+    if (m && Number.isFinite(w) && w > 0){
+      m.weight = w;
+      scheduleDraft('routes');
+    }
   }
 });
 document.addEventListener('change', e => {
@@ -1804,7 +1850,12 @@ document.addEventListener('change', e => {
     if (m){ m.disabled = !t.checked; renderRoutes(); scheduleDraft('routes'); }
   } else if (t.classList.contains('nstrategy')){
     const r = state.graph.routes.find(x => x.id === t.dataset.id);
-    if (r){ r.strategy = t.value; scheduleDraft('routes'); }
+    if (r){ r.strategy = t.value; renderRoutes(); scheduleDraft('routes'); }
+  } else if (t.classList.contains('nweight')){
+    const m = state.graph.models.find(x => x.id === t.dataset.id);
+    const w = parseFloat(t.value);
+    if (m && Number.isFinite(w) && w > 0) m.weight = w;
+    renderRoutes();
   }
 });
 
@@ -2229,7 +2280,7 @@ $('#canvas').addEventListener('drop', e => {
     if (r){ x = r.x + 280; y = r.y + n * 96; }
   }
   state.graph.models.push({id: nextId('m'), provider: payload.provider, model: payload.model,
-    disabled: false, routeId: rid, x, y});
+    disabled: false, weight: 10, routeId: rid, x, y});
   renderRoutes(); scheduleDraft('routes');
   showStatus(rid
     ? `已添加并连线：${payload.provider} / ${payload.model}`
@@ -2456,6 +2507,7 @@ function buildRoutes(quiet){
     o.targets = ts.map(t => {
       const d = {provider:t.provider};
       if (t.model) d.model = t.model;
+      if (t.weight !== 1 && Number.isFinite(t.weight) && t.weight > 0) d.weight = t.weight;
       if (t.disabled) d.disabled = true;
       return d;
     });
@@ -2538,6 +2590,8 @@ async function reload(){
   const data = await api('/config/api/load');
   if (!data.ok){ showStatus('加载失败：' + (data.error || ''), true); return false; }
   state.raw = data.config || {};
+  state.autoUsage = data.auto_usage || {};
+  state.autoLast = data.auto_last || {};
   if (data.drafts){
     state.pendingProviders = !!data.drafts.providers;
     state.pendingRoutes = !!data.drafts.routes;
