@@ -180,6 +180,8 @@ class RouteConfig:
     scheduling: SchedulingConfig | None = None
     # Pool target order for the first attempt (see ROUTE_STRATEGIES).
     strategy: str = "auto"
+    # Public model name advertised on GET /v1/models; unset routes are not listed.
+    favor_name: str | None = None
 
     @property
     def is_pool(self) -> bool:
@@ -515,6 +517,7 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
                 targets=targets,
                 scheduling=sched,
                 strategy=_parse_strategy(r["pattern"], r),
+                favor_name=_parse_favor_name(r),
             ))
             continue
 
@@ -549,8 +552,18 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
             key_index=active_raw - 1,
             preserve_model=preserve_model,
             strategy=_parse_strategy(r["pattern"], r),
+            favor_name=_parse_favor_name(r),
         ))
     return routes
+
+
+def _parse_favor_name(raw: dict) -> str | None:
+    name = raw.get("favor_name")
+    if name is None:
+        return None
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"Route '{raw['pattern']}': 'favor_name' must be a non-empty string")
+    return name.strip()
 
 
 def config_exists(path: str | None = None) -> bool:
@@ -664,6 +677,8 @@ def _serialize_routes(routes: list[RouteConfig]) -> list[dict]:
                 r["strategy"] = route.strategy
             if route.scheduling is not None:
                 r["scheduling"] = _serialize_scheduling(route.scheduling)
+            if route.favor_name:
+                r["favor_name"] = route.favor_name
             result.append(r)
             continue
         r = {"pattern": route.pattern.pattern, "provider": route.provider_name}
@@ -671,6 +686,8 @@ def _serialize_routes(routes: list[RouteConfig]) -> list[dict]:
             r["model"] = route.model
         if route.preserve_model:
             r["preserve_model"] = True
+        if route.favor_name:
+            r["favor_name"] = route.favor_name
         if route.key_index:
             r["active_key"] = route.key_index + 1
         if route.strategy != "auto":

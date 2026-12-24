@@ -1047,6 +1047,7 @@ box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:grab;user-select:none}
 position:absolute;right:-8px;top:50%;transform:translateY(-50%);cursor:crosshair}
 .port:hover{box-shadow:0 0 0 4px var(--chip)}
 .npattern{width:100%;font-family:ui-monospace,Menlo,monospace;font-size:13px;padding:4px 6px}
+.nfavor{width:100%;margin-top:4px;font-size:12px;padding:3px 6px;color:var(--dim)}
 .nstrategy-row{display:flex;gap:6px;align-items:center;margin-top:6px}
 .nstrategy{flex:1;min-width:0;font-size:12px;padding:4px 6px}
 .help-btn{padding:3px 8px;font-size:12px;border-radius:8px}
@@ -1621,6 +1622,7 @@ function renderRoutes(){
         <button class="tiny" data-act="test-route" data-id="${r.id}"${state.routeTesting.has(r.id) ? ' disabled' : ''}>${state.routeTesting.has(r.id) ? '测试中…' : '路由测试'}</button>
         <button class="btn-x" data-act="del-route" data-id="${r.id}" title="删除路由">×</button></div>
       <input class="npattern" data-id="${r.id}" value="${esc(r.pattern)}" placeholder="pattern，如 ^claude-opus-4-7" spellcheck="false" autocomplete="off">
+      <input class="nfavor" data-id="${r.id}" value="${esc(r._orig ? r._orig.favor_name || '' : '')}" placeholder="favor_name（GET /v1/models 暴露名，留空则不暴露）" spellcheck="false" autocomplete="off">
       <div class="nstrategy-row">
         <select class="nstrategy" data-id="${r.id}">${strategyOptions(r.strategy)}</select>
       </div>
@@ -1784,6 +1786,15 @@ document.addEventListener('input', e => {
     const r = state.graph.routes.find(x => x.id === t.dataset.id);
     if (r) r.pattern = t.value;
     scheduleDraft('routes');
+  } else if (t.classList.contains('nfavor')){
+    const v = state.graph.routes.find(x => x.id === t.dataset.id);
+    if (v){
+      const s = t.value.trim();
+      if (!v._orig) v._orig = {};
+      if (s) v._orig.favor_name = s;
+      else delete v._orig.favor_name;
+      scheduleDraft('routes');
+    }
   }
 });
 document.addEventListener('change', e => {
@@ -2423,6 +2434,7 @@ function buildRoutes(quiet){
     const o = JSON.parse(JSON.stringify(v._orig || {}));
     o.pattern = v.pattern;
     ['provider','model','targets','strategy','preserve_model','active_key'].forEach(k => delete o[k]);
+    if (o.favor_name === '') delete o.favor_name;
     const ts = state.graph.models.filter(m => m.routeId === v.id)
       .map(t => ({provider:t.provider, model:t.model || '', disabled:!!t.disabled}));
     if (!ts.length){

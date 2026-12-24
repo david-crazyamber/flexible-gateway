@@ -30,6 +30,7 @@ SUPPORTED_ROUTES = (
     "POST /v1/messages",
     "POST /v1/responses",
     "POST /v1/images/generations",
+    "GET /v1/models",
     "GET /config",
     "GET /config/api/stats",
     "POST /config/api/stats/clear",
@@ -87,9 +88,9 @@ _UNSUPPORTED_FAMILIES: list[tuple[re.Pattern[str], str]] = [
         "Call the upstream provider's native API directly.",
     ),
     (
-        re.compile(r"^/v1/(models|files|fine_tuning|batches|moderations|vector_stores|assistants|threads|uploads)(/.*)?$"),
+        re.compile(r"^/v1/(files|fine_tuning|batches|moderations|vector_stores|assistants|threads|uploads)(/.*)?$"),
         "This OpenAI platform endpoint is not proxied: flexgate is a routing gateway, not an API platform. "
-        "It only serves POST /v1/messages and POST /v1/images/generations.",
+        "It only serves POST /v1/messages, POST /v1/responses, POST /v1/images/generations and GET /v1/models.",
     ),
 ]
 

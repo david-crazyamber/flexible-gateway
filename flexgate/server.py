@@ -307,6 +307,28 @@ async def responses(request: Request) -> JSONResponse:
     return resp
 
 
+async def models_list(request: Request) -> JSONResponse:
+    """OpenAI-shaped GET /v1/models: list every route's favor_name (deduplicated)."""
+    config: GatewayConfig = request.app.state.config
+    _, auth_error = _authenticate(request)
+    if auth_error is not None:
+        return auth_error
+    seen: set[str] = set()
+    data = []
+    for route in config.routes:
+        name = route.favor_name
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        data.append({
+            "id": name,
+            "object": "model",
+            "created": 0,
+            "owned_by": route.provider_name,
+        })
+    return JSONResponse({"object": "list", "data": data})
+
+
 def _load_new_config(config_path: str) -> GatewayConfig | None:
     try:
         return load_config(config_path)
@@ -384,6 +406,7 @@ def create_app(
         Route("/v1/responses", responses, methods=["POST"]),
         Route("/v1/images/generations", _authed_images(images_generate), methods=["POST"]),
         Route("/v1/images/edits", _authed_images(images_edits), methods=["POST"]),
+        Route("/v1/models", models_list, methods=["GET"]),
         # Config management UI (admin password protected, same port as the gateway).
         Route("/config", config_page, methods=["GET"]),
         Route("/config/api/auth/status", admin_status, methods=["GET"]),
