@@ -45,6 +45,9 @@ _WEEKLY_TAPER_WINDOW_S = 3600.0  # taper weekly urgency during the final hour be
 _FIVE_H_WINDOW_SECONDS = 5.0 * 3600.0
 _FIVE_H_GUARD_THRESHOLD = 40.0
 _LOG3 = math.log(3.0)
+# Balanced (auto) mode weighs each target by its token usage over a rolling 5h
+# window — the upstream 5h quota most providers do not expose via an API.
+_AUTO_USAGE_WINDOW_S = 5.0 * 3600.0
 
 
 def _key_fp(base_url: str, key: str) -> str:
@@ -467,6 +470,8 @@ class QuotaScheduler:
         self._usage_fetcher = usage_fetcher
         self._states: dict[str, KeyRuntimeState] = {}
         self._pool_last_dispatch: dict[tuple[str, tuple[str, str, int]], float] = {}
+        self._usage_events: dict[tuple[str, str], deque[tuple[float, int]]] = {}
+        self._last_activity: dict[tuple[str, str], float] = {}
         self.prefix_cache = PrefixAffinityCache()
         self._bg_tasks: set[asyncio.Task] = set()
 
@@ -807,6 +812,69 @@ class QuotaScheduler:
 
         score = weekly_score * five_h_guard * delay_factor * spread_factor
         return available, state.in_flight, score, est_wait
+
+    def _record_usage(self, key: tuple[str, str], usage: UsageObservation | None, now: float) -> None:
+        if usage is None or not usage.seen:
+            return
+        tokens = (
+            usage.input_tokens + usage.output_tokens
+            + usage.cache_read_tokens + usage.cache_creation_tokens
+        )
+        if tokens > 0:
+            self._usage_events.setdefault(key, deque()).append((now, tokens))
+            self._last_activity[key] = now
+
+    def _window_usage(self, key: tuple[str, str], now: float) -> float:
+        events = self._usage_events.get(key)
+        if not events:
+            return 0.0
+        cutoff = now - _AUTO_USAGE_WINDOW_S
+        while events and events[0][0] < cutoff:
+            events.popleft()
+        return float(sum(tokens for _, tokens in events))
+
+    def usage_snapshot(self) -> dict[str, float]:
+        """Windowed token usage keyed by ``provider::model`` for the config UI."""
+        now = self._wall()
+        out: dict[str, float] = {}
+        for key in list(self._usage_events):
+            tokens = self._window_usage(key, now)
+            if tokens > 0:
+                out[f"{key[0]}::{key[1]}"] = tokens
+        return out
+
+    def last_activity_snapshot(self) -> dict[str, float]:
+        """Last successful-use wall timestamp keyed by ``provider::model``."""
+        return {f"{p}::{m}": ts for (p, m), ts in self._last_activity.items()}
+
+    def auto_target_scores(
+        self, targets: list[tuple[ProviderConfig, str, float]]
+    ) -> dict[tuple[str, str], float]:
+        """Balanced mode score per ``(provider.name, model)`` target.
+
+        Base share ``w_i / Σw`` times normalized usage complement
+        ``(1 − u_i / Σu) / Σ(1 − u_j / Σu)``. With no recorded usage the score
+        reduces to the base share, so the highest-weighted target wins.
+        """
+        weights = {(prov.name, model): weight for prov, model, weight in targets}
+        if len(weights) < 2:
+            return {key: 1.0 for key in weights}
+        base_sum = sum(weights.values())
+        if base_sum <= 0.0:
+            return {key: 1.0 for key in weights}
+        now = self._wall()
+        usage = {key: self._window_usage(key, now) for key in weights}
+        total = sum(usage.values())
+        if total <= 0.0:
+            return {key: weights[key] / base_sum for key in weights}
+        complement = {key: 1.0 - usage[key] / total for key in weights}
+        comp_sum = sum(complement.values())
+        if comp_sum <= 0.0:
+            return {key: weights[key] / base_sum for key in weights}
+        return {
+            key: (weights[key] / base_sum) * (complement[key] / comp_sum)
+            for key in weights
+        }
 
     def _is_below_switch_threshold(self, state: KeyRuntimeState, cfg: SchedulingConfig) -> bool:
         """True when this key's 5h remaining% fell below the auto-switch threshold."""
@@ -1406,7 +1474,9 @@ class QuotaScheduler:
     ) -> None:
         """Update overwrite prefix cache for a multi-target pool route."""
         now_mono = self._mono()
+        now_wall = self._wall()
         self._pool_last_dispatch[(plan.scope, used.binding)] = now_mono
+        self._record_usage((used.provider.name, used.model), usage, now_wall)
         if not sched_cfg.enabled or sched_cfg.prefix_sticky == "off":
             return
         if not plan.prefix_hashes:

@@ -18,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-CURRENT_CONFIG_VERSION = 11
+CURRENT_CONFIG_VERSION = 12
 
 # ── per-step migration rules ──────────────────────────────────────
 # Each rule takes the raw config dict at version N and returns it upgraded
@@ -151,6 +151,22 @@ def _migrate_10_to_11(data: dict) -> dict:
     return data
 
 
+def _migrate_11_to_12(data: dict) -> dict:
+    """Drop the removed `random` route strategy (falls back to `auto`).
+
+    Random selection was unpredictable for users; affected routes return to
+    the default balanced strategy.
+    """
+    routes = list(data.get("routes") or [])
+    for entry in data.get("schedule") or []:
+        if isinstance(entry, dict):
+            routes.extend(entry.get("routes") or [])
+    for route in routes:
+        if isinstance(route, dict) and route.get("strategy") == "random":
+            route.pop("strategy", None)
+    return data
+
+
 # version N → rule upgrading N to N+1
 MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     0: _migrate_0_to_1,
@@ -164,6 +180,7 @@ MIGRATIONS: dict[int, Callable[[dict], dict]] = {
     8: _migrate_8_to_9,
     9: _migrate_9_to_10,
     10: _migrate_10_to_11,
+    11: _migrate_11_to_12,
 }
 
 

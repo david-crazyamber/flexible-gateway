@@ -13,6 +13,7 @@ import yaml
 
 from flexgate import cli
 from flexgate import db
+from flexgate.migrate import CURRENT_CONFIG_VERSION
 from flexgate.config import (
     ApiKey,
     ClientKey,
@@ -101,7 +102,7 @@ class ClientKeyConfigTests(unittest.TestCase):
         out = os.path.join(self.dir.name, "config.yaml")
         save_config(cfg, out)
         raw = db.load_raw(out)
-        self.assertEqual(raw["config_version"], 11)
+        self.assertEqual(raw["config_version"], CURRENT_CONFIG_VERSION)
         self.assertEqual(raw["client_keys"][0]["name"], "alice")
         with open(db.db_path(out), "rb") as f:
             self.assertNotIn(b"fg-alice", f.read())

@@ -128,12 +128,19 @@ class StrategyOrderTests(unittest.TestCase):
 
         class Scheduler:
             available = {"a": True, "b": True, "c": True}
+            scores = {}
 
             def state_for(self, provider, entry):
                 return None
 
             def _score_key(self, provider, entry, state, cfg):
                 return (self.available[provider.name], 0, 1.0, 0.0)
+
+            def auto_target_scores(self, targets):
+                return {
+                    (p.name, m): self.scores.get((p.name, m), 1.0)
+                    for p, m, _w in targets
+                }
 
         plan = SimpleNamespace(candidates=list(cands), reason="", is_new_prefix=False)
         targets = [(provs[n], f"m-{n}", 1.0) for n in ("a", "b", "c")]
@@ -169,10 +176,18 @@ class StrategyOrderTests(unittest.TestCase):
             first.append(p.candidates[0].provider.name)
         self.assertEqual(sorted(first), ["a", "b", "c"])
 
+    def test_auto_orders_by_balanced_score(self):
+        sched, plan, route, targets = self._setup()
+        route.strategy = "auto"
+        sched.scores = {("a", "m-a"): 0.1, ("b", "m-b"): 0.5, ("c", "m-c"): 0.3}
+        plan.candidates = [plan.candidates[1], plan.candidates[2], plan.candidates[0]]
+        _apply_pool_strategy(sched, None, plan, route, targets)
+        self.assertEqual([c.provider.name for c in plan.candidates], ["b", "c", "a"])
+
     def test_strategy_never_promotes_cooling_candidate(self):
         sched, plan, route, targets = self._setup()
         sched.available["c"] = False
-        route.strategy = "random"
+        route.strategy = "round_robin"
         for _ in range(10):
             p = SimpleNamespace(candidates=list(plan.candidates), reason="", is_new_prefix=False)
             _apply_pool_strategy(sched, None, p, route, targets)
@@ -180,7 +195,7 @@ class StrategyOrderTests(unittest.TestCase):
             self.assertEqual(p.candidates[-1].provider.name, "c")
 
     def test_bound_session_stays_first_for_all_strategies(self):
-        for strat in ("round_robin", "failover", "random"):
+        for strat in ("round_robin", "failover", "auto"):
             sched, plan, route, targets = self._setup()
             route.strategy = strat
             plan.matched_binding = plan.candidates[1].binding
@@ -203,7 +218,7 @@ class PoolUnavailableTests(unittest.IsolatedAsyncioTestCase):
             pattern=re.compile("^x$"),
             provider_name="p",
             targets=[RouteTarget("p", "m")],
-            strategy="random",
+            strategy="failover",
             scheduling=SchedulingConfig(enabled=True),
         )
         cand = SimpleNamespace(

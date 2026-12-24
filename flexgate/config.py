@@ -90,9 +90,10 @@ PREFIX_STICKY_MODES = ("off", "weak", "strict")
 DEFAULT_PREFIX_CACHE_TTL_SECONDS = 3 * 24 * 3600.0  # 3 days max retention
 
 # How a multi-target pool route chooses which enabled target gets the first
-# attempt: "auto" keeps the quota-aware ranking (unchanged default behavior);
-# the rest pick from the currently usable targets only.
-ROUTE_STRATEGIES = ("auto", "round_robin", "failover", "random")
+# attempt: "auto" = balanced mode (base weight × local usage complement),
+# "failover" = first available in config order, "round_robin" = rotate new
+# sessions. All pick from the currently usable targets only.
+ROUTE_STRATEGIES = ("auto", "round_robin", "failover")
 
 
 @dataclass
