@@ -22,7 +22,7 @@ import time
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 MAGIC = b"FGPROF1"
-EXPORT_VERSION = 2  # payload carries profile_id (stable profile reference)
+EXPORT_VERSION = 3  # payload carries profile_id and ui preferences
 _SALT_LEN = 16
 _NONCE_LEN = 12
 _SCRYPT_N = 2 ** 15

@@ -583,6 +583,33 @@ def _canvas_pref(value: object) -> dict | None:
     return {"routes": out_routes, "models": out_models}
 
 
+def _sanitize_ui(value: object) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    ui = {}
+    if "palette_width" in value:
+        width = value.get("palette_width")
+        if (
+            isinstance(width, bool)
+            or not isinstance(width, (int, float))
+            or not 120 <= width <= 2000
+        ):
+            return None
+        ui["palette_width"] = int(round(width))
+    for key in ("route_bg", "model_bg"):
+        if key in value:
+            pref = _color_pref(value.get(key))
+            if pref is None:
+                return None
+            ui[key] = pref
+    if "canvas" in value:
+        canvas = _canvas_pref(value.get("canvas"))
+        if canvas is None:
+            return None
+        ui["canvas"] = canvas
+    return ui
+
+
 async def ui_save(request: Request):
     path = _config_path(request)
     if not path:
@@ -803,6 +830,9 @@ async def profiles_export(request: Request):
         return _fail(f"failed to read profile: {exc}", 500)
     payload = dict(raw)
     payload.pop("config_version", None)
+    ui = db.get_pref(base, name, "ui", None)
+    if isinstance(ui, dict):
+        payload["ui"] = ui
     payload["profile_name"] = name
     payload["profile_id"] = db.profile_id(base, name)
     payload["format_version"] = EXPORT_VERSION
@@ -840,8 +870,13 @@ async def profiles_import(request: Request):
     payload.pop("exported_at", None)
     format_version = payload.pop("format_version", None)
     export_id = payload.pop("profile_id", None)
+    ui = payload.pop("ui", None)
     if isinstance(format_version, int) and format_version > EXPORT_VERSION:
         return _fail("this export was written by a newer flexgate", 400)
+    if ui is not None:
+        ui = _sanitize_ui(ui)
+        if ui is None:
+            return _fail("export has invalid ui preferences", 400)
     name = body.get("name")
     if name is None:
         if not isinstance(export_name, str) or not export_name:
@@ -873,6 +908,8 @@ async def profiles_import(request: Request):
     save_profile(base, name, payload)
     if not existed and isinstance(export_id, int):
         db.adopt_profile_id(base, name, export_id)
+    if ui is not None:
+        db.set_pref(base, name, "ui", ui)
     active = getattr(request.app.state, "profile", "")
     if name == active:
         err = _reload_effective(request)

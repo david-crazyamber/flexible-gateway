@@ -168,6 +168,16 @@ class ExportFormatTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as d:
             base = os.path.join(d, "config.yaml")
             save_profile(base, "default", _raw())
+            ui = {
+                "palette_width": 320,
+                "route_bg": {"color": "#13fbd5", "opacity": 30},
+                "model_bg": {"color": "#4eb9ef", "opacity": 25},
+                "canvas": {
+                    "routes": [{"pattern": ".*", "x": 40, "y": 80}],
+                    "models": [{"route": ".*", "provider": "p1", "model": "m1", "x": 360, "y": 80}],
+                },
+            }
+            db.set_pref(base, "default", "ui", ui)
             client = await self._client(base)
             resp = await client.post(
                 "/config/api/profiles/export",
@@ -175,8 +185,9 @@ class ExportFormatTests(unittest.IsolatedAsyncioTestCase):
             )
             data = base64.b64decode(resp.json()["data_b64"])
             payload = decrypt_profile(data, "pw123")
-            self.assertEqual(payload["format_version"], 2)
+            self.assertEqual(payload["format_version"], 3)
             self.assertEqual(payload["profile_id"], db.profile_id(base, "default"))
+            self.assertEqual(payload["ui"], ui)
 
     async def test_import_preserves_id_and_legacy_export_still_works(self):
         import base64
@@ -187,6 +198,15 @@ class ExportFormatTests(unittest.IsolatedAsyncioTestCase):
             base_a = os.path.join(da, "config.yaml")
             save_profile(base_a, "default", _raw())
             save_profile(base_a, "work", _raw())
+            ui = {
+                "route_bg": {"color": "#13fbd5", "opacity": 30},
+                "model_bg": {"color": "#4eb9ef", "opacity": 25},
+                "canvas": {
+                    "routes": [{"pattern": ".*", "x": 40, "y": 80}],
+                    "models": [],
+                },
+            }
+            db.set_pref(base_a, "work", "ui", ui)
             exported_id = db.profile_id(base_a, "work")
             client_a = await self._client(base_a)
             resp = await client_a.post(
@@ -206,6 +226,7 @@ class ExportFormatTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(body["ok"])
             self.assertEqual(body["name"], "work")
             self.assertEqual(body["id"], exported_id)
+            self.assertEqual(db.get_pref(base_b, "work", "ui"), ui)
 
             # a legacy (v1) export has no format_version/profile_id and stores
             # active_key as a 1-based position; it still imports cleanly
@@ -227,6 +248,27 @@ class ExportFormatTests(unittest.IsolatedAsyncioTestCase):
                 cfg.routes[0].active_key,
                 cfg.providers["p1"].api_keys[want.index("k2")].fingerprint,
             )
+
+    async def test_import_rejects_invalid_ui_preferences(self):
+        import base64
+
+        from flexgate.profile import encrypt_profile
+
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, "config.yaml")
+            save_profile(base, "default", _raw())
+            client = await self._client(base)
+            bad = dict(_raw())
+            bad["profile_name"] = "broken"
+            bad["ui"] = {"route_bg": {"color": "red", "opacity": 30}}
+            blob = base64.b64encode(encrypt_profile(bad, "pw123")).decode("ascii")
+            resp = await client.post(
+                "/config/api/profiles/import",
+                json={"password": "pw123", "data_b64": blob},
+            )
+            self.assertEqual(resp.status_code, 400)
+            self.assertNotIn("broken", list_profiles(base))
+
 
 if __name__ == "__main__":
     unittest.main()
