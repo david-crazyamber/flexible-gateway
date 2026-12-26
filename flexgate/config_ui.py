@@ -2814,7 +2814,7 @@ $('#profile-rename').onclick = async () => {
 };
 $('#profile-delete').onclick = async () => {
   const name = $('#profile-select').value;
-  if (!name) return;; }
+  if (!name) return;
   if (!(await uiConfirm(`删除 profile “${name}”？（不可恢复）`, {title:'删除 profile', okText:'删除', danger:true}))) return;
   const r = await api('/config/api/profiles/delete', {name});
   if (!r.ok){ showStatus('删除失败：' + (r.error || ''), true); return; }
