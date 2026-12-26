@@ -809,21 +809,15 @@ def cmd_config_path(args: argparse.Namespace) -> None:
 
 def _client_key_profile_path(args: argparse.Namespace) -> tuple[str, str]:
     from flexgate import db
-    from flexgate.profile import DEFAULT, effective_config_path, profile_path
+    from flexgate.profile import effective_config_path
 
     base = args.config
     profile = getattr(args, "profile", None)
     if profile:
-        if profile.lower() == DEFAULT:
-            path, name = base, DEFAULT
-        else:
-            try:
-                path = profile_path(base, profile)
-            except ValueError as exc:
-                raise FileNotFoundError(str(exc)) from exc
-            name = profile
+        path = db.profile_virtual_path(base, profile)
+        name = profile
         if not db.exists(path, name):
-            raise FileNotFoundError(f"Profile '{profile}' not found: {path}")
+            raise FileNotFoundError(f"Profile '{profile}' not found: {base}")
         return path, name
     path, name = effective_config_path(base)
     if not db.exists(path, name):

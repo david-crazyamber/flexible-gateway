@@ -282,12 +282,14 @@ class ClientKeyServerTests(unittest.IsolatedAsyncioTestCase):
         await self.client.post(
             "/v1/messages", json=body, headers={"x-api-key": "fg-alice"}
         )
+        # the store keys rows by client-key fingerprint (stable across renames)
         snap = self.app.state.stats.snapshot("default")
-        keys = {k["key"]: k for k in snap["^claude-sonnet"]["all"]["keys"]}
-        self.assertEqual(keys["alice"]["requests"], 2)
-        self.assertEqual(keys["alice"]["input_tokens"], 4)
+        rows = snap["^claude-sonnet"]["all"]["keys"]
+        total = [r for r in rows if r["requests"] == 2][0]
+        self.assertTrue(total["key"])
+        self.assertEqual(total["input_tokens"], 4)
         totals = self.app.state.stats.key_totals("default")["all"]
-        self.assertEqual(totals[0]["key"], "alice")
+        self.assertEqual(totals[0]["key"], total["key"])
         self.assertEqual(totals[0]["requests"], 2)
         resp = await self.client.get("/config/api/stats")
         body = resp.json()

@@ -38,6 +38,7 @@ from flexgate.config_ui import (
     provider_models,
     provider_test,
     profiles_delete,
+    profiles_rename,
     profiles_export,
     profiles_import,
     profiles_list,
@@ -51,7 +52,7 @@ from flexgate.fallback import error_json, fallback
 from flexgate.images import images_edits, images_generate
 from flexgate.proxy import handle_pool_request, handle_request
 from flexgate.stats import load_stats
-from flexgate.profile import effective_config_path
+from flexgate.profile import active_profile, effective_config_path
 from flexgate import db
 from flexgate.responses import (
     TranslationError,
@@ -104,7 +105,7 @@ def _client_key_index(app) -> dict[str, tuple[str, GatewayConfig, ClientKey]]:
     if cached is not None and cached[0] == signature:
         return cached[1]
     index: dict[str, tuple[str, GatewayConfig, ClientKey]] = {}
-    for name in ["default", *db.profile_names(base)]:
+    for name in db.profile_names(base):
         try:
             raw = db.load_raw(base, name)
             if raw is None:
@@ -141,7 +142,7 @@ def _authenticate(request: Request) -> tuple[ClientKey | None, JSONResponse | No
                 return ck, None
     config: GatewayConfig = request.app.state.config
     request.state.config = config
-    request.state.profile = getattr(request.app.state, "profile", "default")
+    request.state.profile = getattr(request.app.state, "profile", "")
     if not config.client_keys:
         return None, None
     logger.warning(
@@ -158,10 +159,10 @@ def _make_record(request: Request):
     if stats is None:
         return None
     profile = getattr(request.state, "profile", None) or getattr(
-        request.app.state, "profile", "default"
+        request.app.state, "profile", ""
     )
     client_key = getattr(request.state, "client_key", None)
-    key_label = client_key.label if client_key else ""
+    key_label = client_key.fingerprint if client_key else ""
 
     def record(pattern, model, input_tokens=0, output_tokens=0):
         stats.record(
@@ -427,12 +428,14 @@ def create_app(
     config: GatewayConfig,
     config_path: str | None = None,
     base_config_path: str | None = None,
-    profile: str = "default",
+    profile: str = "",
 ) -> Starlette:
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(connect=10, read=3600, write=10, pool=10),
     )
     scheduler = QuotaScheduler()
+    if not profile:
+        profile = active_profile(base_config_path or config_path or "") or ""
     stats = load_stats(base_config_path or config_path) if (base_config_path or config_path) else None
 
     def _authed_images(handler):
@@ -481,6 +484,7 @@ def create_app(
         Route("/config/api/profiles/switch", _admin_guarded(profiles_switch), methods=["POST"]),
         Route("/config/api/profiles/new", _admin_guarded(profiles_new), methods=["POST"]),
         Route("/config/api/profiles/delete", _admin_guarded(profiles_delete), methods=["POST"]),
+        Route("/config/api/profiles/rename", _admin_guarded(profiles_rename), methods=["POST"]),
         Route("/config/api/profiles/export", _admin_guarded(profiles_export), methods=["POST"]),
         Route("/config/api/profiles/import", _admin_guarded(profiles_import), methods=["POST"]),
         # Catch-all last: structured, reasoned errors for anything unsupported.

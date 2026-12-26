@@ -86,7 +86,7 @@ class DispatchTranslationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attempts[1].headers["authorization"], "Bearer sk-second-key-2222")
         self.assertTrue(all(r.url.path == "/v1/responses" for r in attempts))
         self.assertTrue(all(json.loads(r.content)["model"] == "gpt-6.2-sol" for r in attempts))
-        self.assertEqual(route.key_index, 1)
+        self.assertEqual(route.active_key, provider.api_keys[1].fingerprint)
 
     def test_defaults_are_model_specific(self):
         for model, limit in [("MiniMax-M4", 65536), ("deepseek-flash", 65536),

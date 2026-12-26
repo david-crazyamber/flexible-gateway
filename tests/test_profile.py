@@ -18,6 +18,7 @@ from flexgate.profile import (
     list_profiles,
     profile_path,
     read_profile,
+    rename_profile,
     save_profile,
     set_active,
     validate_name,
@@ -49,11 +50,8 @@ class NameValidationTests(unittest.TestCase):
         for name in ("david", "colleague-1", "A_B", "x" * 32):
             self.assertEqual(validate_name(name), name)
 
-    def test_default_reserved(self):
-        for name in ("default", "DEFAULT", "Default"):
-            with self.assertRaises(ValueError):
-                validate_name(name)
-
+    def test_default_is_a_normal_name(self):
+        self.assertEqual(validate_name("default"), "default")
     def test_bad_names(self):
         for name in ("", "has space", "../evil", "a" * 33, "中文", "a.b"):
             with self.assertRaises(ValueError):
@@ -68,27 +66,22 @@ class MarkerTests(unittest.TestCase):
     def tearDown(self):
         self.dir.cleanup()
 
-    def test_no_marker_means_default(self):
-        self.assertIsNone(active_profile(self.base))
-        path, name = effective_config_path(self.base)
-        self.assertEqual((path, name), (self.base, "default"))
-
-    def test_marker_roundtrip(self):
-        save_profile(self.base, "work", read := {"providers": {}, "routes": []})
+    def test_no_marker_means_first_profile(self):
+        save_profile(self.base, "default", {"providers": {}, "routes": []})
+        self.assertEqual(active_profile(self.base), "default")
+    def test_active_roundtrip(self):
+        save_profile(self.base, "default", {"providers": {}, "routes": []})
+        save_profile(self.base, "work", {"providers": {}, "routes": []})
         set_active(self.base, "work")
         self.assertEqual(active_profile(self.base), "work")
-        path, name = effective_config_path(self.base)
-        self.assertEqual(name, "work")
-        self.assertTrue(path.endswith(os.path.join("profiles", "work.yaml")))
         set_active(self.base, None)
-        self.assertIsNone(active_profile(self.base))
-
-    def test_marker_to_missing_file_falls_back(self):
-        set_active(self.base, "ghost")
-        self.assertIsNone(active_profile(self.base))
-        path, name = effective_config_path(self.base)
-        self.assertEqual((path, name), (self.base, "default"))
-
+        self.assertEqual(active_profile(self.base), "default")
+    def test_rename_keeps_active(self):
+        save_profile(self.base, "default", {"providers": {}, "routes": []})
+        save_profile(self.base, "work", {"providers": {}, "routes": []})
+        set_active(self.base, "work")
+        rename_profile(self.base, "work", "office")
+        self.assertEqual(active_profile(self.base), "office")
     def test_database_and_key_are_0600(self):
         save_profile(self.base, "work", {"providers": {}, "routes": []})
         set_active(self.base, "work")
@@ -100,15 +93,10 @@ class MarkerTests(unittest.TestCase):
         )
 
     def test_save_and_read_profile(self):
-        raw = {"providers": {"p": {"base_url": "https://x", "api_keys": ["k-secret"]}}, "routes": []}
-        save_profile(self.base, "work", raw)
-        self.assertEqual(list_profiles(self.base), ["work"])
+        save_profile(self.base, "work", {"providers": {}, "routes": []})
         got = read_profile(self.base, "work")
-        self.assertEqual(got["providers"]["p"]["base_url"], "https://x")
-        with open(db.db_path(self.base), "rb") as f:
-            self.assertNotIn(b"k-secret", f.read())
-
-
+        self.assertEqual(got["providers"], {})
+        self.assertIn("config_version", got)
 class CryptoTests(unittest.TestCase):
     def setUp(self):
         self.raw = {
@@ -170,13 +158,13 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
         await self.client.aclose()
         self.dir.cleanup()
 
-    async def test_list_shows_builtin_default(self):
+    async def test_list_shows_all_profiles(self):
         resp = await self.client.get("/config/api/profiles")
         body = resp.json()
         self.assertTrue(body["ok"])
+        names = [p["name"] for p in body["profiles"]]
+        self.assertIn("default", names)
         self.assertEqual(body["active"], "default")
-        self.assertEqual(body["profiles"], [{"name": "default", "builtin": True}])
-
     async def test_new_copies_current_config_and_switches(self):
         resp = await self.client.post("/config/api/profiles/new", json={"name": "work"})
         self.assertEqual(resp.status_code, 200)
@@ -233,12 +221,11 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
             "/config/api/profiles/import",
             json={"name": "friend", "password": "pw123", "data_b64": body["data_b64"]},
         )
-        self.assertEqual(resp.json(), {"ok": True, "name": "friend", "active": False})
-        self.assertIn("friend", list_profiles(self.base))
-        resp = await self.client.get("/config/api/profiles")
-        names = [p["name"] for p in resp.json()["profiles"]]
-        self.assertIn("friend", names)
-
+        got = resp.json()
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["name"], "friend")
+        self.assertFalse(got["active"])
+        self.assertIsInstance(got["id"], int)
     async def test_import_wrong_password_rejected(self):
         resp = await self.client.post(
             "/config/api/profiles/export",

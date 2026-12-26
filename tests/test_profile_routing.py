@@ -100,7 +100,9 @@ class ProfileRoutingTests(unittest.IsolatedAsyncioTestCase):
         resp = await self._messages("key-work")
         self.assertEqual(resp.status_code, 200)
         with db.connection(self.base) as conn:
-            rows = conn.execute("SELECT DISTINCT profile FROM events").fetchall()
+            rows = conn.execute(
+                "SELECT p.name FROM events e JOIN profiles p ON p.id = e.profile_id"
+            ).fetchall()
         self.assertIn(("work",), rows)
 
     async def test_unknown_or_missing_key_falls_back_to_active_profile(self):

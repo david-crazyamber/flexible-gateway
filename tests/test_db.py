@@ -62,29 +62,3 @@ class DatabaseTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FLEXGATE_MASTER_KEY": "11" * 32}):
             with self.assertRaises(ValueError):
                 db.load_raw(self.base)
-
-    def test_legacy_stats_events_migrated(self):
-        legacy = os.path.join(self.dir.name, "config.stats.db")
-        conn = sqlite3.connect(legacy)
-        conn.execute(
-            "CREATE TABLE events (ts INTEGER NOT NULL, day TEXT NOT NULL, "
-            "profile TEXT NOT NULL DEFAULT 'default', client_key TEXT NOT NULL DEFAULT '', "
-            "pattern TEXT NOT NULL, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, "
-            "output_tokens INTEGER NOT NULL DEFAULT 0)"
-        )
-        conn.execute(
-            "INSERT INTO events VALUES (1700000000, '2024-01-01', 'work', 'alice', "
-            "'^claude-sonnet', 'm1', 7, 8)"
-        )
-        conn.commit()
-        conn.close()
-        store = StatsStore(db.db_path(self.base))
-        entry = store.snapshot("work")["^claude-sonnet"]
-        self.assertEqual(entry["all"]["requests"], 1)
-        self.assertEqual(entry["all"]["input_tokens"], 7)
-        self.assertEqual(store.key_totals("work")["all"][0]["key"], "alice")
-        self.assertFalse(os.path.exists(legacy))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -85,6 +85,12 @@ class ApiKey:
     five_hour_weight: float = 1.0
     admin_key: str = ""
 
+    @property
+    def fingerprint(self) -> str:
+        import hashlib
+
+        return hashlib.sha256(self.key.encode()).hexdigest()[:16]
+
 
 PREFIX_STICKY_MODES = ("off", "weak", "strict")
 DEFAULT_PREFIX_CACHE_TTL_SECONDS = 3 * 24 * 3600.0  # 3 days max retention
@@ -166,11 +172,11 @@ class RouteConfig:
     pattern: re.Pattern[str]
     provider_name: str
     model: str | None = None
-    # Pointer into the provider's api_keys: which key requests on this route
-    # start from (0-based index; serialized as the 1-based `active_key`
-    # field). The proxy advances it in memory when a key fails and fallback
-    # kicks in; a full circle with every key failing returns the last error.
-    key_index: int = 0
+    # Fingerprint of the provider key this route starts from ("" = the first
+    # key). Stored by fingerprint, never by position, so reordering or removing
+    # keys can never silently point a route at another account. The proxy
+    # advances it in memory when a key fails.
+    active_key: str = ""
     # When True and `model` is omitted, forward the incoming request's model
     # name verbatim instead of falling back to `available_models[0]`.
     preserve_model: bool = False
@@ -471,6 +477,25 @@ def _parse_strategy(pattern: str, raw: object) -> str:
     return strategy
 
 
+def _parse_active_key(pattern: str, raw: object, provider: ProviderConfig) -> str:
+    """Fingerprint of the route's starting API key ("" = first key).
+
+    Older configs and exports store a 1-based position; it is mapped to that
+    key's fingerprint so later reordering or removal cannot shift it.
+    """
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, str):
+        return raw
+    n = len(provider.api_keys)
+    if isinstance(raw, bool) or not isinstance(raw, int) or not (1 <= raw <= n):
+        raise ValueError(
+            f"Route '{pattern}': 'active_key' must be a key fingerprint or a "
+            f"position 1..{n} in provider '{provider.name}'"
+        )
+    return provider.api_keys[raw - 1].fingerprint
+
+
 def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) -> list[RouteConfig]:
     routes: list[RouteConfig] = []
     for r in raw_routes:
@@ -513,7 +538,7 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
                 pattern=re.compile(r["pattern"]),
                 provider_name=targets[0].provider_name,
                 model=targets[0].model,
-                key_index=0,
+                active_key="",
                 preserve_model=False,
                 targets=targets,
                 scheduling=sched,
@@ -536,21 +561,14 @@ def _parse_routes(raw_routes: list[dict], providers: dict[str, ProviderConfig]) 
                 f"Add 'available_models' to provider '{prov_name}', set 'preserve_model: true', or set an explicit 'model' on the route."
             )
         n_keys = len(providers[prov_name].api_keys)
-        active_raw = r.get("active_key", 1)
-        if (
-            isinstance(active_raw, bool)
-            or not isinstance(active_raw, int)
-            or not (1 <= active_raw <= n_keys)
-        ):
-            raise ValueError(
-                f"Route '{r['pattern']}': 'active_key' must be an integer between 1 "
-                f"and {n_keys} (a position in provider '{prov_name}' api_keys)"
-            )
+        active_key = _parse_active_key(
+            r["pattern"], r.get("active_key"), providers[prov_name]
+        )
         routes.append(RouteConfig(
             pattern=re.compile(r["pattern"]),
             provider_name=prov_name,
             model=model,
-            key_index=active_raw - 1,
+            active_key=active_key,
             preserve_model=preserve_model,
             strategy=_parse_strategy(r["pattern"], r),
             favor_name=_parse_favor_name(r),
@@ -689,8 +707,8 @@ def _serialize_routes(routes: list[RouteConfig]) -> list[dict]:
             r["preserve_model"] = True
         if route.favor_name:
             r["favor_name"] = route.favor_name
-        if route.key_index:
-            r["active_key"] = route.key_index + 1
+        if route.active_key:
+            r["active_key"] = route.active_key
         if route.strategy != "auto":
             r["strategy"] = route.strategy
         result.append(r)

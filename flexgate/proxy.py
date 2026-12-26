@@ -61,6 +61,14 @@ MODEL_SUPPORTED_EFFORTS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _key_start_index(keys, active_key: str) -> int:
+    """Index of the provider key a route starts from (fingerprint, else first)."""
+    for i, key in enumerate(keys):
+        if key.fingerprint == active_key:
+            return i
+    return 0
+
+
 def map_effort_for_model(model: str, effort: str) -> str:
     """Map a 5-level thinking effort onto the tiers supported by ``model``."""
     norm = effort.strip().lower()
@@ -297,7 +305,7 @@ async def handle_request(
         pacing_budget: float | None = provider.scheduling.max_delay_seconds if provider.scheduling else None
     else:
         plan = None
-        start = route.key_index % n
+        start = _key_start_index(keys, route.active_key)
         candidate_indices = [(start + step) % n for step in range(n)]
         pacing_budget = None
 
@@ -377,7 +385,7 @@ async def handle_request(
 
         last_error = resp if isinstance(resp, JSONResponse) else last_error
         if not use_scheduler:
-            route.key_index = (index + 1) % n
+            route.active_key = keys[(index + 1) % n].fingerprint
             if step < len(candidate_indices) - 1:
                 logger.warning(
                     "Provider %s key #%d (%s%s) failed; switching active key to #%d",

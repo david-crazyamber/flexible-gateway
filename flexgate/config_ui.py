@@ -21,6 +21,7 @@ import json
 import math
 import os
 import shutil
+import datetime
 import time
 from urllib.parse import urlsplit
 
@@ -35,12 +36,13 @@ from flexgate.healthcheck import _check_one, check_client_styles_async
 from flexgate.migrate import CURRENT_CONFIG_VERSION, read_raw_config
 from flexgate import db
 from flexgate.profile import (
-    DEFAULT,
+    EXPORT_VERSION,
     decrypt_profile,
     encrypt_profile,
     list_profiles,
     profile_path,
     read_profile,
+    rename_profile,
     save_profile,
     set_active,
     validate_name,
@@ -155,7 +157,8 @@ async def config_page(request: Request) -> HTMLResponse:
 
 
 def _profile_of(config_path: str) -> str:
-    return db.split_config_path(config_path)[1]
+    _base, name = db.split_config_path(config_path)
+    return name or db.active_profile_name(config_path) or db.FIRST_PROFILE_NAME
 
 
 def _legacy_dir(config_path: str) -> str:
@@ -338,7 +341,7 @@ def _backup(config_path: str) -> str | None:
     source = db.db_path(config_path)
     if not os.path.exists(source):
         return None
-    backup = f"{source}.backup-{time.strftime('%Y%m%d-%H%M%S-%f')}"
+    backup = f"{source}.backup-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')}"
     db.backup_db(source, backup)
     for old in sorted(glob.glob(f"{source}.backup-*"))[:-BACKUP_KEEP]:
         try:
@@ -481,7 +484,7 @@ async def client_keys_list(request: Request) -> JSONResponse:
             keys.append({k: item[k] for k in ("key", "name", "models", "targets") if k in item})
     return JSONResponse({
         "ok": True,
-        "profile": getattr(request.app.state, "profile", "default"),
+        "profile": getattr(request.app.state, "profile", ""),
         "path": os.path.abspath(db.db_path(path)),
         "client_keys": keys,
     })
@@ -621,12 +624,24 @@ async def stats_snapshot(request: Request):
         return JSONResponse({"ok": True, "routes": {}})
     config = getattr(request.app.state, "config", None)
     patterns = [r.pattern.pattern for r in getattr(config, "routes", [])]
-    profile = getattr(request.app.state, "profile", "default")
-    return JSONResponse({
-        "ok": True,
-        "routes": stats.snapshot(profile, patterns),
-        "keys": stats.key_totals(profile),
-    })
+    profile = getattr(request.app.state, "profile", "")
+    labels = {ck.fingerprint: ck.label for ck in getattr(config, "client_keys", [])}
+
+    def _relabel(rows):
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("key"), str):
+                row["key"] = labels.get(row["key"], row["key"])
+        return rows
+
+    routes = stats.snapshot(profile, patterns)
+    for entry in routes.values():
+        for data in entry.values():
+            if isinstance(data, dict) and isinstance(data.get("keys"), list):
+                _relabel(data["keys"])
+    totals = {
+        period: _relabel(rows) for period, rows in stats.key_totals(profile).items()
+    }
+    return JSONResponse({"ok": True, "routes": routes, "keys": totals})
 
 
 async def stats_clear(request: Request):
@@ -637,7 +652,7 @@ async def stats_clear(request: Request):
         return _fail("body must be a JSON object")
     stats = getattr(request.app.state, "stats", None)
     if stats is not None:
-        stats.clear(getattr(request.app.state, "profile", "default"))
+        stats.clear(getattr(request.app.state, "profile", ""))
     return JSONResponse({"ok": True})
 
 
@@ -646,11 +661,10 @@ def _base_path(request: Request) -> str | None:
 
 
 async def profiles_list(request: Request):
-    active = getattr(request.app.state, "profile", "default")
+    active = getattr(request.app.state, "profile", "")
     base = _base_path(request)
-    profiles = [{"name": "default", "builtin": True}]
-    for name in list_profiles(base) if base else []:
-        profiles.append({"name": name, "builtin": False})
+    names = list_profiles(base) if base else []
+    profiles = [{"name": name} for name in names]
     return JSONResponse({"ok": True, "active": active, "profiles": profiles})
 
 
@@ -675,9 +689,9 @@ async def profiles_switch(request: Request):
     name = body.get("name")
     if not isinstance(name, str):
         return _fail("'name' must be a string")
-    if name != "default" and name not in list_profiles(base):
+    if name not in list_profiles(base):
         return _fail(f"unknown profile {name!r}")
-    set_active(base, None if name == "default" else name)
+    set_active(base, name)
     err = _reload_effective(request)
     if err:
         return err
@@ -714,6 +728,32 @@ async def profiles_new(request: Request):
     return JSONResponse({"ok": True, "active": name})
 
 
+async def profiles_rename(request: Request):
+    body, err = await _json_request(request)
+    if err:
+        return err
+    if not isinstance(body, dict):
+        return _fail("body must be a JSON object")
+    old = body.get("name")
+    new = body.get("new_name")
+    if not isinstance(old, str) or not isinstance(new, str):
+        return _fail("'name' and 'new_name' must be strings")
+    base = _base_path(request)
+    if not base:
+        return _fail("server was started without a config path", 500)
+    if old not in list_profiles(base):
+        return _fail(f"unknown profile {old!r}")
+    try:
+        rename_profile(base, old, new)
+    except (ValueError, FileExistsError, FileNotFoundError) as exc:
+        return _fail(str(exc))
+    if getattr(request.app.state, "profile", None) == old:
+        err = _reload_effective(request)
+        if err:
+            return err
+    return JSONResponse({"ok": True, "name": new})
+
+
 async def profiles_delete(request: Request):
     body, err = await _json_request(request)
     if err:
@@ -721,20 +761,24 @@ async def profiles_delete(request: Request):
     if not isinstance(body, dict):
         return _fail("body must be a JSON object")
     name = body.get("name")
-    if not isinstance(name, str) or name == "default":
-        return _fail("'name' must be a named profile")
+    if not isinstance(name, str):
+        return _fail("'name' must be a string")
     base = _base_path(request)
     if not base:
         return _fail("server was started without a config path", 500)
-    if name not in list_profiles(base):
+    names = list_profiles(base)
+    if name not in names:
         return _fail(f"unknown profile {name!r}")
+    remaining = [p for p in names if p != name]
+    if not remaining:
+        return _fail("cannot delete the last profile")
     db.delete_profile(base, name)
     if getattr(request.app.state, "profile", None) == name:
-        set_active(base, None)
+        set_active(base, remaining[0])
         err = _reload_effective(request)
         if err:
             return err
-        return JSONResponse({"ok": True, "active": "default"})
+        return JSONResponse({"ok": True, "active": remaining[0]})
     return JSONResponse({"ok": True})
 
 
@@ -751,18 +795,17 @@ async def profiles_export(request: Request):
     base = _base_path(request)
     if not base:
         return _fail("server was started without a config path", 500)
+    if name not in list_profiles(base):
+        return _fail(f"unknown profile {name!r}")
     try:
-        if name == "default":
-            raw = read_raw_config(base)
-        else:
-            if name not in list_profiles(base):
-                return _fail(f"unknown profile {name!r}")
-            raw = read_profile(base, name)
+        raw = read_profile(base, name)
     except Exception as exc:
         return _fail(f"failed to read profile: {exc}", 500)
     payload = dict(raw)
     payload.pop("config_version", None)
     payload["profile_name"] = name
+    payload["profile_id"] = db.profile_id(base, name)
+    payload["format_version"] = EXPORT_VERSION
     payload["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
     try:
         data = encrypt_profile(payload, password)
@@ -795,21 +838,25 @@ async def profiles_import(request: Request):
         return _fail(str(exc))
     export_name = payload.pop("profile_name", None)
     payload.pop("exported_at", None)
+    format_version = payload.pop("format_version", None)
+    export_id = payload.pop("profile_id", None)
+    if isinstance(format_version, int) and format_version > EXPORT_VERSION:
+        return _fail("this export was written by a newer flexgate", 400)
     name = body.get("name")
     if name is None:
         if not isinstance(export_name, str) or not export_name:
             return _fail("the export has no usable profile name; pass 'name'")
         name = export_name
     name = str(name)
-    if name != DEFAULT:
-        try:
-            name = validate_name(name)
-        except ValueError as exc:
-            return _fail(str(exc))
+    try:
+        name = validate_name(name)
+    except ValueError as exc:
+        return _fail(str(exc))
     base = _base_path(request)
     if not base:
         return _fail("server was started without a config path", 500)
-    if db.exists(base, name) and body.get("overwrite") is not True:
+    existed = db.exists(base, name)
+    if existed and body.get("overwrite") is not True:
         return JSONResponse(
             {
                 "ok": False,
@@ -824,12 +871,19 @@ async def profiles_import(request: Request):
     except Exception as exc:
         return _fail(f"config rejected: {exc}", 400)
     save_profile(base, name, payload)
-    active = getattr(request.app.state, "profile", "default")
+    if not existed and isinstance(export_id, int):
+        db.adopt_profile_id(base, name, export_id)
+    active = getattr(request.app.state, "profile", "")
     if name == active:
         err = _reload_effective(request)
         if err:
             return err
-    return JSONResponse({"ok": True, "name": name, "active": name == active})
+    return JSONResponse({
+        "ok": True,
+        "name": name,
+        "id": db.profile_id(base, name),
+        "active": name == active,
+    })
 
 
 def _unlink(path: str) -> None:
@@ -1120,6 +1174,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
     <button id="profile-new" type="button" title="把当前配置复制成新 profile 并切换">新建</button>
     <button id="profile-import" type="button" title="导入 .flexgate-profile 或明文 YAML">导入</button>
     <button id="profile-export" type="button" title="导出当前或指定 profile（密码加密）">导出</button>
+    <button id="profile-rename" type="button" title="重命名当前选中的 profile">改名</button>
     <button id="profile-delete" type="button" title="删除当前选中的 profile">删除</button>
   </div>
 </header>
@@ -2666,10 +2721,10 @@ async function loadProfiles(){
   for (const p of profileList){
     const opt = document.createElement('option');
     opt.value = p.name;
-    opt.textContent = p.builtin ? p.name + '（内置）' : p.name;
+    opt.textContent = p.name;
     sel.appendChild(opt);
   }
-  sel.value = r.active || 'default';
+  sel.value = r.active || (profileList[0] && profileList[0].name) || '';
 }
 $('#profile-select').onchange = async () => {
   const name = $('#profile-select').value;
@@ -2748,13 +2803,22 @@ $('#pd-ok').onclick = async () => {
     $('#profile-dialog').close();
   }
 };
+$('#profile-rename').onclick = async () => {
+  const old = $('#profile-select').value;
+  if (!old) return;
+  const next = (prompt(`把 profile “${old}” 改名为：`, old) || '').trim();
+  if (!next || next === old) return;
+  const r = await api('/config/api/profiles/rename', {name: old, new_name: next});
+  if (!r.ok){ showStatus('改名失败：' + (r.error || ''), true); return; }
+  location.reload();
+};
 $('#profile-delete').onclick = async () => {
   const name = $('#profile-select').value;
-  if (name === 'default'){ await uiAlert('内置 default profile 不能删除'); return; }
+  if (!name) return;; }
   if (!(await uiConfirm(`删除 profile “${name}”？（不可恢复）`, {title:'删除 profile', okText:'删除', danger:true}))) return;
   const r = await api('/config/api/profiles/delete', {name});
   if (!r.ok){ showStatus('删除失败：' + (r.error || ''), true); return; }
-  if (r.active === 'default') location.reload();
+  if (r.active) location.reload();
   else await loadProfiles();
 };
 

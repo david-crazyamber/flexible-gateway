@@ -32,7 +32,9 @@ class BootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             base = os.path.join(d, "data", "config.yaml")  # parent dir missing too
             effective, profile = bootstrap_config(base)
-            self.assertEqual((effective, profile), (base, "default"))
+            self.assertEqual(
+                (effective, profile), (db.profile_virtual_path(base, "default"), "default")
+            )
 
             cfg = load_config(base)
             self.assertIn("minimax", cfg.providers)

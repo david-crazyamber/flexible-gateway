@@ -19,10 +19,10 @@ import os
 import re
 import time
 
-DEFAULT = "default"
 _NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 
 MAGIC = b"FGPROF1"
+EXPORT_VERSION = 2  # payload carries profile_id (stable profile reference)
 _SALT_LEN = 16
 _NONCE_LEN = 12
 _SCRYPT_N = 2 ** 15
@@ -31,14 +31,8 @@ _SCRYPT_N = 2 ** 15
 def validate_name(name: str) -> str:
     """Raise ValueError for an unusable profile name; return it otherwise."""
     if not name or not _NAME_RE.match(name):
-        raise ValueError(
-            f"invalid profile name {name!r} (1-32 letters/digits/_/-, no 'default')"
-        )
-    if name.lower() == DEFAULT:
-        raise ValueError("'default' is the built-in profile name; pick another")
+        raise ValueError(f"invalid profile name {name!r} (1-32 letters/digits/_/-)")
     return name
-
-
 def profiles_dir(base_path: str) -> str:
     return os.path.join(os.path.dirname(os.path.abspath(base_path)), "profiles")
 
@@ -50,65 +44,40 @@ def profile_path(base_path: str, name: str) -> str:
 def active_profile(base_path: str) -> str | None:
     from flexgate import db
 
-    name = db.get_meta(base_path, "active_profile")
-    marker = os.path.join(profiles_dir(base_path), "active")
-    migrated = False
-    if not name:
-        try:
-            with open(marker, encoding="utf-8") as f:
-                name = f.read().strip()
-                migrated = bool(name)
-        except FileNotFoundError:
-            name = None
-    if name and name != DEFAULT and db.load_raw(base_path, name) is not None:
-        if migrated:
-            db.set_meta(base_path, "active_profile", name)
-        try:
-            os.remove(marker)
-        except OSError:
-            pass
-        return name
-    return None
+    return db.active_profile_name(base_path)
 
 
 def set_active(base_path: str, name: str | None) -> None:
-    """Persist the active profile: None/'default' → main config, else named."""
     from flexgate import db
 
-    if name and name != DEFAULT:
-        validate_name(name)
-        db.set_meta(base_path, "active_profile", name)
-    else:
-        db.set_meta(base_path, "active_profile", None)
-    try:
-        os.remove(os.path.join(profiles_dir(base_path), "active"))
-    except FileNotFoundError:
-        pass
+    db.set_active_profile(base_path, name)
 
 
 def effective_config_path(base_path: str) -> tuple[str, str]:
-    """(path to load, profile name) for the current active profile."""
-    name = active_profile(base_path)
-    if name:
-        return profile_path(base_path, name), name
-    return base_path, DEFAULT
+    """Virtual path + name of the profile the gateway serves.
 
-
-def save_profile(base_path: str, name: str, raw: dict) -> str:
-    """Store a profile (full config dict) in the encrypted system database.
-
-    ``name`` is a named profile or the built-in ``default`` profile; creating a
-    *new* profile called ``default`` stays rejected by the ``validate_name``
-    callers (``flexgate config_ui.profiles_new``).
+    The active marker stores the profile id, so a rename keeps the selection;
+    without a marker the first stored profile wins.
     """
     from flexgate import db
 
-    if name != DEFAULT:
-        validate_name(name)
+    name = active_profile(base_path) or db.FIRST_PROFILE_NAME
+    return db.profile_virtual_path(base_path, name), name
+def save_profile(base_path: str, name: str, raw: dict) -> str:
+    """Store a profile (full config dict) in the encrypted system database."""
+    from flexgate import db
+
+    validate_name(name)
     raw["config_version"] = _current_config_version()
     return db.save_raw(base_path, raw, name)
 
 
+def rename_profile(base_path: str, old: str, new: str) -> str:
+    """Rename a profile: one UPDATE, since every other row is keyed by its id."""
+    from flexgate import db
+
+    validate_name(new)
+    return db.rename_profile(base_path, old, new)
 def read_profile(base_path: str, name: str) -> dict:
     from flexgate import db
 

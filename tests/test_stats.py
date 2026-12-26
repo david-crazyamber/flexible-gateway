@@ -56,6 +56,8 @@ class StatsStoreTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
         self.store = load_stats(os.path.join(self.dir.name, "config.yaml"))
+        for name in ("default", "other"):
+            db.save_raw(os.path.join(self.dir.name, "config.yaml"), {"providers": {}, "routes": []}, name)
 
     def tearDown(self):
         self.dir.cleanup()
@@ -63,8 +65,8 @@ class StatsStoreTests(unittest.TestCase):
     def _insert(self, day: str, pattern: str = "^claude-sonnet", model: str = "m1", inp: int = 1, out: int = 2, ts: int = 0):
         with db.connection(self.store.path) as conn:
             conn.execute(
-                "INSERT INTO events (ts, day, pattern, model, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?)",
-                (ts or 1_700_000_000, day, pattern, model, inp, out),
+                "INSERT INTO events (ts, day, profile_id, pattern, model, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (ts or 1_700_000_000, day, 1, pattern, model, inp, out),
             )
             conn.commit()
 
@@ -152,32 +154,6 @@ class StatsStoreTests(unittest.TestCase):
         self.store.clear("other")
         self.assertEqual(self.store.snapshot("other"), {})
         self.assertEqual(self.store.snapshot("default")["^claude-sonnet"]["all"]["requests"], 1)
-
-    def test_old_db_without_profile_column_migrates(self):
-        import sqlite3
-
-        os.remove(self.store.path)
-        conn = sqlite3.connect(self.store.path)
-        conn.execute(
-            "CREATE TABLE events (ts INTEGER NOT NULL, day TEXT NOT NULL, pattern TEXT NOT NULL, "
-            "model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, "
-            "output_tokens INTEGER NOT NULL DEFAULT 0)"
-        )
-        conn.execute(
-            "CREATE INDEX idx_events_pattern_ts ON events(pattern, ts)"
-        )
-        conn.execute(
-            "INSERT INTO events (ts, day, pattern, model, input_tokens, output_tokens) "
-            "VALUES (1700000000, '2024-01-01', '^claude-sonnet', 'm1', 7, 8)"
-        )
-        conn.commit()
-        conn.close()
-        store = StatsStore(self.store.path)
-        entry = store.snapshot()["^claude-sonnet"]
-        self.assertEqual(entry["all"]["requests"], 1)
-        self.assertEqual(entry["all"]["input_tokens"], 7)
-        store.record("^claude-sonnet", "m1", 1, 1, profile="other")
-        self.assertEqual(store.snapshot("other")["^claude-sonnet"]["all"]["requests"], 1)
 
     def test_file_permissions_0600(self):
         mode = stat.S_IMODE(os.stat(self.store.path).st_mode)
