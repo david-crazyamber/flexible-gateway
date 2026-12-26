@@ -233,7 +233,7 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
             "/config/api/profiles/import",
             json={"name": "friend", "password": "pw123", "data_b64": body["data_b64"]},
         )
-        self.assertEqual(resp.json(), {"ok": True, "name": "friend"})
+        self.assertEqual(resp.json(), {"ok": True, "name": "friend", "active": False})
         self.assertIn("friend", list_profiles(self.base))
         resp = await self.client.get("/config/api/profiles")
         names = [p["name"] for p in resp.json()["profiles"]]
@@ -252,23 +252,27 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.status_code, 400)
         self.assertIn("password", resp.json()["error"])
 
-    async def test_import_rejects_reserved_and_duplicate_names(self):
+    async def test_import_requires_overwrite_for_existing_profile(self):
         resp = await self.client.post(
             "/config/api/profiles/export",
             json={"name": "default", "password": "pw123"},
         )
         data_b64 = resp.json()["data_b64"]
+        # no name passed → the export's own name (default) is targeted, which
+        # already exists and therefore needs an explicit overwrite
         resp = await self.client.post(
             "/config/api/profiles/import",
             json={"password": "pw123", "data_b64": data_b64},
         )
-        # default export has no usable name and none was passed
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 409)
+        self.assertTrue(resp.json()["exists"])
+        self.assertEqual(resp.json()["name"], "default")
         resp = await self.client.post(
             "/config/api/profiles/import",
-            json={"name": "default", "password": "pw123", "data_b64": data_b64},
+            json={"password": "pw123", "data_b64": data_b64, "overwrite": True},
         )
-        self.assertEqual(resp.status_code, 400)
+        self.assertTrue(resp.json()["ok"])
+        self.assertEqual(resp.json()["name"], "default")
         resp = await self.client.post(
             "/config/api/profiles/import",
             json={"name": "friend", "password": "pw123", "data_b64": data_b64},
@@ -278,7 +282,7 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
             "/config/api/profiles/import",
             json={"name": "friend", "password": "pw123", "data_b64": data_b64},
         )
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 409)
         self.assertIn("already exists", resp.json()["error"])
 
     async def test_switch_unknown_profile_rejected(self):

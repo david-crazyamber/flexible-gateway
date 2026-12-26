@@ -95,10 +95,16 @@ def effective_config_path(base_path: str) -> tuple[str, str]:
 
 
 def save_profile(base_path: str, name: str, raw: dict) -> str:
-    """Store a profile (full config dict) in the encrypted system database."""
+    """Store a profile (full config dict) in the encrypted system database.
+
+    ``name`` is a named profile or the built-in ``default`` profile; creating a
+    *new* profile called ``default`` stays rejected by the ``validate_name``
+    callers (``flexgate config_ui.profiles_new``).
+    """
     from flexgate import db
 
-    validate_name(name)
+    if name != DEFAULT:
+        validate_name(name)
     raw["config_version"] = _current_config_version()
     return db.save_raw(base_path, raw, name)
 

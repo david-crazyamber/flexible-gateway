@@ -24,9 +24,9 @@ from flexgate.config import (
     RouteConfig,
     SchedulingConfig,
     CURRENT_CONFIG_VERSION,
-    DEFAULT_CONFIG_TEMPLATE,
     TIER_PATTERNS,
     config_exists,
+    default_config_raw,
     parse_config_raw,
     _serialize_scheduling,
     get_default_config_path,
@@ -557,7 +557,6 @@ def _signal_reload(config_path: str) -> str | None:
 
 
 def cmd_config_init(args: argparse.Namespace) -> None:
-    import yaml
     from flexgate import db
 
     config_path = args.config
@@ -568,9 +567,7 @@ def cmd_config_init(args: argparse.Namespace) -> None:
         else:
             print(_yellow(f"Config already exists: {config_path}"))
         return
-    raw = yaml.safe_load(DEFAULT_CONFIG_TEMPLATE) or {}
-    raw["config_version"] = CURRENT_CONFIG_VERSION
-    db.save_raw(config_path, raw)
+    db.save_raw(config_path, default_config_raw())
     if _wants_json(args):
         _emit_json({"ok": True, "path": config_path, "created": True})
         return

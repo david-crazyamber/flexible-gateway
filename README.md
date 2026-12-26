@@ -141,9 +141,12 @@ flexgate service install
 ```bash
 docker build -t flexgate .
 docker compose up -d --no-build
-# 首次使用先初始化配置：
-docker compose run --rm flexgate config init
 ```
+
+`data/` 为空也没关系：首次启动会自动创建 `flexgate.db`、`flexgate.key` 和一份
+默认配置（等同 `flexgate config init`），不会再因为缺配置起不来。打开
+`http://<host>:19927/config`，首次进入先设置管理员密码，然后填 provider / API key，
+或从另一台机器导出的 `.flexgate-profile` 直接导入。
 
 容器内用 `flexgate run --host 0.0.0.0 --port 9927` 启动，compose 把宿主
 19927 映射到容器 9927，不占用本地服务的 9927，两边可同时运行（把客户端

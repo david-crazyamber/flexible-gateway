@@ -35,6 +35,7 @@ from flexgate.healthcheck import _check_one, check_client_styles_async
 from flexgate.migrate import CURRENT_CONFIG_VERSION, read_raw_config
 from flexgate import db
 from flexgate.profile import (
+    DEFAULT,
     decrypt_profile,
     encrypt_profile,
     list_profiles,
@@ -795,29 +796,40 @@ async def profiles_import(request: Request):
     export_name = payload.pop("profile_name", None)
     payload.pop("exported_at", None)
     name = body.get("name")
-    if name is not None:
-        try:
-            name = validate_name(str(name))
-        except ValueError as exc:
-            return _fail(str(exc))
-    else:
-        if not isinstance(export_name, str) or not export_name or export_name.lower() == "default":
+    if name is None:
+        if not isinstance(export_name, str) or not export_name:
             return _fail("the export has no usable profile name; pass 'name'")
+        name = export_name
+    name = str(name)
+    if name != DEFAULT:
         try:
-            name = validate_name(export_name)
+            name = validate_name(name)
         except ValueError as exc:
             return _fail(str(exc))
     base = _base_path(request)
     if not base:
         return _fail("server was started without a config path", 500)
-    if name in list_profiles(base):
-        return _fail(f"profile {name!r} already exists")
+    if db.exists(base, name) and body.get("overwrite") is not True:
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": f"profile {name!r} already exists",
+                "name": name,
+                "exists": True,
+            },
+            status_code=409,
+        )
     try:
         parse_config_raw(payload, name)
     except Exception as exc:
         return _fail(f"config rejected: {exc}", 400)
     save_profile(base, name, payload)
-    return JSONResponse({"ok": True, "name": name})
+    active = getattr(request.app.state, "profile", "default")
+    if name == active:
+        err = _reload_effective(request)
+        if err:
+            return err
+    return JSONResponse({"ok": True, "name": name, "active": name == active})
 
 
 def _unlink(path: str) -> None:
@@ -2710,9 +2722,14 @@ $('#pd-ok').onclick = async () => {
     const body = {password: $('#pd-import-password').value, data_b64: btoa(bin)};
     const name = $('#pd-import-name').value.trim();
     if (name) body.name = name;
-    const r = await api('/config/api/profiles/import', body);
+    let r = await api('/config/api/profiles/import', body);
+    if (r.exists && await uiConfirm(`profile “${r.name}” 已存在，用导入的内容覆盖它？（当前内容会被替换）`, {title:'导入 profile', okText:'覆盖', danger:true})){
+      body.overwrite = true;
+      r = await api('/config/api/profiles/import', body);
+    }
     if (!r.ok){ await uiAlert('导入失败：' + (r.error || '')); return; }
     $('#profile-dialog').close();
+    if (r.active){ location.reload(); return; }
     await loadProfiles();
     showStatus('已导入 profile：' + r.name + '（在右上角下拉切换）');
   } else {

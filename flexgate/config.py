@@ -951,3 +951,12 @@ routes:
     provider: ustc
     model: "deepseek-v4-pro"
 """
+
+
+def default_config_raw() -> dict:
+    """Raw config of a freshly initialized gateway (template + current version)."""
+    import yaml
+
+    raw = yaml.safe_load(DEFAULT_CONFIG_TEMPLATE) or {}
+    raw["config_version"] = CURRENT_CONFIG_VERSION
+    return raw
