@@ -105,7 +105,7 @@ def _map_size(size: object) -> dict[str, int]:
 
 async def images_generate(request: Request) -> JSONResponse:
     t0 = time.monotonic()
-    config: GatewayConfig = request.app.state.config
+    config: GatewayConfig = getattr(request.state, "config", None) or request.app.state.config
     client: httpx.AsyncClient = request.app.state.client
 
     try:

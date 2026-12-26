@@ -15,7 +15,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from flexgate.config import ClientKey, GatewayConfig, get_default_config_path, load_config
+from flexgate.config import (
+    ClientKey,
+    GatewayConfig,
+    get_default_config_path,
+    load_config,
+    parse_config_raw,
+)
 from flexgate.config_ui import (
     admin_authorized,
     admin_login,
@@ -82,17 +88,62 @@ def _extract_client_key(headers) -> str:
     return ""
 
 
+def _client_key_index(app) -> dict[str, tuple[str, GatewayConfig, ClientKey]]:
+    """Map every profile's client API keys to (profile, config, client_key).
+
+    Cached on the app and rebuilt only when the stored profiles change, so a
+    key configured in any profile selects that profile for the request.
+    """
+    base = getattr(app.state, "base_config_path", None) or getattr(
+        app.state, "config_path", None
+    )
+    if not base:
+        return {}
+    signature = db.profile_signature(base)
+    cached = getattr(app.state, "client_key_index", None)
+    if cached is not None and cached[0] == signature:
+        return cached[1]
+    index: dict[str, tuple[str, GatewayConfig, ClientKey]] = {}
+    for name in ["default", *db.profile_names(base)]:
+        try:
+            raw = db.load_raw(base, name)
+            if raw is None:
+                continue
+            config = parse_config_raw(raw, db.profile_virtual_path(base, name))
+        except Exception:
+            logger.exception("Skipping profile %s while indexing client keys", name)
+            continue
+        for ck in config.client_keys:
+            index.setdefault(ck.key, (name, config, ck))
+    app.state.client_key_index = (signature, index)
+    return index
+
+
+def _request_config(request: Request) -> GatewayConfig:
+    return getattr(request.state, "config", None) or request.app.state.config
+
+
 def _authenticate(request: Request) -> tuple[ClientKey | None, JSONResponse | None]:
-    """Enforce client_keys when configured; no keys configured keeps legacy open access."""
-    config: GatewayConfig = request.app.state.config
-    if not config.client_keys:
-        return None, None
+    """Resolve the profile a request belongs to from its client API key.
+
+    A key configured in any profile selects that profile for this request
+    (routing, upstream keys, /v1/models and stats) without changing the active
+    profile. Unknown or absent keys fall back to the active profile, which keeps
+    the legacy open access when it has no client_keys.
+    """
     presented = _extract_client_key(request.headers)
     if presented:
-        for ck in config.client_keys:
-            if hmac.compare_digest(ck.key, presented):
+        for key, (profile_name, config, ck) in _client_key_index(request.app).items():
+            if hmac.compare_digest(key, presented):
                 request.state.client_key = ck
+                request.state.config = config
+                request.state.profile = profile_name
                 return ck, None
+    config: GatewayConfig = request.app.state.config
+    request.state.config = config
+    request.state.profile = getattr(request.app.state, "profile", "default")
+    if not config.client_keys:
+        return None, None
     logger.warning(
         "Rejected %s %s: invalid or missing client API key",
         request.method, request.url.path,
@@ -106,7 +157,9 @@ def _make_record(request: Request):
     stats = getattr(request.app.state, "stats", None)
     if stats is None:
         return None
-    profile = getattr(request.app.state, "profile", "default")
+    profile = getattr(request.state, "profile", None) or getattr(
+        request.app.state, "profile", "default"
+    )
     client_key = getattr(request.state, "client_key", None)
     key_label = client_key.label if client_key else ""
 
@@ -146,11 +199,11 @@ def _apply_effective(app, load_file: bool = False) -> bool:
 
 async def messages(request: Request) -> JSONResponse:
     t0 = time.monotonic()
-    config: GatewayConfig = request.app.state.config
     client: httpx.AsyncClient = request.app.state.client
     client_key, auth_error = _authenticate(request)
     if auth_error is not None:
         return auth_error
+    config: GatewayConfig = _request_config(request)
     client_key_fp = client_key.fingerprint if client_key else ""
 
     body_bytes = await request.body()
@@ -218,11 +271,11 @@ async def responses(request: Request) -> JSONResponse:
     ``flexgate.responses``, which translates request and answer (JSON and
     SSE) between the Responses and Messages protocols."""
     t0 = time.monotonic()
-    config: GatewayConfig = request.app.state.config
     client: httpx.AsyncClient = request.app.state.client
     client_key, auth_error = _authenticate(request)
     if auth_error is not None:
         return auth_error
+    config: GatewayConfig = _request_config(request)
     client_key_fp = client_key.fingerprint if client_key else ""
 
     body_bytes = await request.body()
@@ -309,10 +362,10 @@ async def responses(request: Request) -> JSONResponse:
 
 async def models_list(request: Request) -> JSONResponse:
     """OpenAI-shaped GET /v1/models: list every route's favor_name (deduplicated)."""
-    config: GatewayConfig = request.app.state.config
     _, auth_error = _authenticate(request)
     if auth_error is not None:
         return auth_error
+    config: GatewayConfig = _request_config(request)
     seen: set[str] = set()
     data = []
     for route in config.routes:

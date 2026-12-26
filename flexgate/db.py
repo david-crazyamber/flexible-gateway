@@ -316,6 +316,17 @@ def profile_names(base: str) -> list[str]:
         )
 
 
+def profile_signature(base: str) -> tuple:
+    """Cheap change detector for the stored profiles (names + updated_at)."""
+    _import_legacy_profiles(base)
+    with connection(base) as conn:
+        return tuple(
+            conn.execute(
+                "SELECT name, updated_at FROM profiles ORDER BY name"
+            ).fetchall()
+        )
+
+
 def profile_virtual_path(base: str, name: str) -> str:
     base_abs = os.path.abspath(base)
     if name == "default":
