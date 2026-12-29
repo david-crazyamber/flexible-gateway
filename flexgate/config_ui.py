@@ -465,6 +465,31 @@ async def draft_discard(request: Request):
     return JSONResponse({"ok": True})
 
 
+def _client_key_conflict(base: str, profile: str, keys: list[str]) -> str | None:
+    """Return the other profile that already owns one of these client keys.
+
+    Client keys select a profile at request time, so the same key in two
+    profiles would silently shadow one of them.
+    """
+    wanted = set(keys)
+    if not wanted:
+        return None
+    for name in list_profiles(base):
+        if name == profile:
+            continue
+        try:
+            raw = db.load_raw(base, name)
+        except Exception:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for item in raw.get("client_keys") or []:
+            k = item.get("key") if isinstance(item, dict) else item
+            if isinstance(k, str) and k.strip() in wanted:
+                return name
+    return None
+
+
 async def client_keys_list(request: Request) -> JSONResponse:
     path = _config_path(request)
     if not path:
@@ -513,6 +538,17 @@ async def client_keys_save(request: Request) -> JSONResponse:
         parse_config_raw(data, path)
     except Exception as exc:
         return _fail(f"config rejected: {exc}", 400)
+    keys = [
+        (item.get("key") if isinstance(item, dict) else item)
+        for item in (data.get("client_keys") or [])
+    ]
+    owner = _client_key_conflict(
+        _base_path(request) or path,
+        _profile_of(path),
+        [k.strip() for k in keys if isinstance(k, str)],
+    )
+    if owner:
+        return _fail(f"client key already used by profile {owner!r}", 409)
     try:
         backup = _backup(path)
         db.save_raw(path, data)
@@ -902,9 +938,12 @@ async def profiles_import(request: Request):
             status_code=409,
         )
     try:
-        parse_config_raw(payload, name)
+        imported_cfg = parse_config_raw(payload, name)
     except Exception as exc:
         return _fail(f"config rejected: {exc}", 400)
+    owner = _client_key_conflict(base, name, [ck.key for ck in imported_cfg.client_keys])
+    if owner:
+        return _fail(f"client key already used by profile {owner!r}", 409)
     save_profile(base, name, payload)
     if not existed and isinstance(export_id, int):
         db.adopt_profile_id(base, name, export_id)
@@ -1028,7 +1067,7 @@ dialog .field{display:flex;gap:8px;align-items:center;margin-top:14px}
 #app-dialog{width:min(420px,92vw)}
 #app-dialog-msg{white-space:pre-wrap;line-height:1.6;font-size:13px}
 dialog input[type=text],dialog select{width:100%}
-#client-keys-dialog{width:min(600px,94vw)}
+#client-keys-dialog{width:min(880px,96vw)}
 .ck-context{display:grid;gap:3px;padding:10px 12px;margin-bottom:12px;border:1px solid var(--line);
 border-radius:10px;background:var(--chip);font-size:12px;line-height:1.5}
 .ck-context code{word-break:break-all}
@@ -1039,14 +1078,18 @@ border-radius:10px;background:var(--chip);font-size:12px;line-height:1.5}
 .ck-table{width:100%;border-collapse:collapse;table-layout:fixed}
 .ck-table th{font-size:11px;font-weight:600;color:var(--dim);text-align:left;padding:8px 10px;
 background:var(--chip);border-bottom:1px solid var(--line)}
+.ck-table th:first-child{width:140px}
+.ck-table th:nth-child(3),.ck-table td:nth-child(3){width:44px;text-align:right}
+.ck-table th:nth-child(4),.ck-table td:nth-child(4){width:84px;text-align:right}
 .ck-table th:last-child,.ck-table td:last-child{width:72px;text-align:right}
 .ck-table td{padding:8px 10px;border-top:1px solid var(--line);vertical-align:middle;font-size:13px}
 .ck-table tbody tr:first-child td{border-top:none}
 .ck-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500}
 .ck-keycell{display:flex;align-items:center;gap:8px;min-width:0}
-.ck-mask{font-family:ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.05em}
+.ck-mask{font-family:ui-monospace,Menlo,monospace;color:var(--dim);letter-spacing:.05em;cursor:pointer;user-select:none}
+.ck-mask.revealed{color:var(--fg);letter-spacing:0;white-space:nowrap;user-select:text;cursor:text}
 .ck-empty{text-align:center;color:var(--dim);padding:18px 10px;font-size:12px}
-.ck-table td button{padding:3px 9px;font-size:12px}
+.ck-table td button{padding:3px 9px;font-size:12px;white-space:nowrap}
 .frow{display:flex;gap:8px;margin-top:16px;justify-content:flex-end}
 .cv-wrap{display:flex;gap:0;height:calc(100vh - 100px);min-height:520px}
 #palette{width:230px;flex:none;background:var(--card);border:1px solid var(--line);
@@ -1301,7 +1344,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
   </div>
   <div class="ck-table-wrap">
     <table class="ck-table">
-      <thead><tr><th>名称</th><th>API Key</th><th></th></tr></thead>
+      <thead><tr><th>名称</th><th>API Key</th><th></th><th></th><th></th></tr></thead>
       <tbody id="ck-list"></tbody>
     </table>
   </div>
@@ -2861,32 +2904,46 @@ $('#profile-delete').onclick = async () => {
 
 /* ---------- client keys ---------- */
 let ckList = [];
-function genClientKey(){
-  const b = new Uint8Array(24);
+function genClientKey(profile){
+  const b = new Uint8Array(18);
   crypto.getRandomValues(b);
   let s = '';
   for (const x of b) s += String.fromCharCode(x);
-  return 'fg-' + btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+  const nonce = btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+  return 'sk-' + (profile || 'default') + '-' + nonce;
 }
 function maskClientKey(k){
-  return String(k || '').startsWith('fg-') ? 'fg-••••••••' : '••••••••';
+  const s = String(k || '');
+  if (s.startsWith('fg-')) return 'fg-••••••••';
+  const i = s.lastIndexOf('-');
+  if (s.startsWith('sk-') && i > 2) return s.slice(0, i + 1) + '••••••••';
+  return '••••••••';
 }
 async function copyToClipboard(text){
+  let wrote = false;
   try {
     if (navigator.clipboard && window.isSecureContext){
       await navigator.clipboard.writeText(text);
-      return true;
+      wrote = true;
     }
   } catch (e) {}
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed'; ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.focus(); ta.select();
-  let ok = false;
-  try { ok = document.execCommand('copy'); } catch (e) {}
-  ta.remove();
-  return ok;
+  if (!wrote){
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed'; ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus(); ta.select();
+    try { wrote = document.execCommand('copy'); } catch (e) {}
+    ta.remove();
+  }
+  if (!wrote) return false;
+  // read back: some browsers report success while writing nothing
+  try {
+    if (navigator.clipboard && navigator.clipboard.readText && window.isSecureContext){
+      return (await navigator.clipboard.readText()) === text;
+    }
+  } catch (e) {}
+  return true;
 }
 function renderClientKeys(){
   const box = $('#ck-list');
@@ -2894,7 +2951,7 @@ function renderClientKeys(){
   if (!ckList.length){
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 3; td.className = 'ck-empty'; td.textContent = '还没有 API key';
+    td.colSpan = 5; td.className = 'ck-empty'; td.textContent = '还没有 API key';
     tr.appendChild(td); box.appendChild(tr);
     return;
   }
@@ -2906,6 +2963,17 @@ function renderClientKeys(){
     const keyWrap = document.createElement('div'); keyWrap.className = 'ck-keycell';
     const maskEl = document.createElement('span'); maskEl.className = 'ck-mask';
     maskEl.textContent = maskClientKey(k.key);
+    maskEl.title = '点击显示/隐藏完整 key';
+    const eye = document.createElement('button');
+    eye.type = 'button'; eye.className = 'tiny'; eye.textContent = '👁';
+    eye.title = '显示/隐藏完整 key';
+    const setShown = shown => {
+      maskEl.classList.toggle('revealed', shown);
+      maskEl.textContent = shown ? k.key : maskClientKey(k.key);
+      eye.textContent = shown ? '🙈' : '👁';
+    };
+    maskEl.onclick = () => setShown(!maskEl.classList.contains('revealed'));
+    eye.onclick = () => setShown(!maskEl.classList.contains('revealed'));
     const copy = document.createElement('button');
     copy.type = 'button'; copy.className = 'tiny'; copy.textContent = '复制';
     copy.onclick = async () => {
@@ -2917,14 +2985,16 @@ function renderClientKeys(){
         await uiAlert('复制失败，请重试');
       }
     };
-    keyWrap.append(maskEl, copy);
+    keyWrap.appendChild(maskEl);
     key.appendChild(keyWrap);
+    const eyeTd = document.createElement('td'); eyeTd.appendChild(eye);
+    const copyTd = document.createElement('td'); copyTd.appendChild(copy);
     const action = document.createElement('td');
     const del = document.createElement('button');
     del.type = 'button'; del.className = 'danger'; del.textContent = '删除';
     del.onclick = () => removeClientKey(i);
     action.appendChild(del);
-    tr.append(name, key, action);
+    tr.append(name, key, eyeTd, copyTd, action);
     box.appendChild(tr);
   });
 }
@@ -2953,7 +3023,7 @@ async function addClientKey(){
   const name = $('#ck-name').value.trim();
   if (!name){ await uiAlert('请输入名称'); $('#ck-name').focus(); return; }
   if (ckList.some(k => k.name === name)){ await uiAlert('同名 API key 已存在'); $('#ck-name').focus(); return; }
-  if (await saveClientKeys(ckList.concat([{key: genClientKey(), name}]))){
+  if (await saveClientKeys(ckList.concat([{key: genClientKey($('#ck-profile').textContent), name}]))){
     $('#ck-name').value = '';
     $('#ck-name').focus();
   }

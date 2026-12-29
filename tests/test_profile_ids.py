@@ -249,6 +249,53 @@ class ExportFormatTests(unittest.IsolatedAsyncioTestCase):
                 cfg.providers["p1"].api_keys[want.index("k2")].fingerprint,
             )
 
+    async def test_client_key_collision_across_profiles_is_rejected(self):
+        import base64
+
+        import httpx
+
+        from flexgate.config import load_config
+        from flexgate.profile import encrypt_profile, set_active
+        from flexgate.server import create_app
+
+        with tempfile.TemporaryDirectory() as d:
+            base = os.path.join(d, "config.yaml")
+            save_profile(base, "default", {**_raw(), "client_keys": ["sk-shared-1"]})
+            save_profile(base, "work", _raw())
+            client = await self._client(base)
+            payload = dict(_raw())
+            payload["profile_name"] = "work2"
+            payload["client_keys"] = ["sk-shared-1"]
+            blob = base64.b64encode(encrypt_profile(payload, "pw123")).decode("ascii")
+            resp = await client.post(
+                "/config/api/profiles/import",
+                json={"password": "pw123", "data_b64": blob},
+            )
+            self.assertEqual(resp.status_code, 409)
+            self.assertNotIn("work2", list_profiles(base))
+            # overwriting the profile that owns the key is allowed
+            resp = await client.post(
+                "/config/api/profiles/import",
+                json={"password": "pw123", "data_b64": blob, "name": "default", "overwrite": True},
+            )
+            self.assertTrue(resp.json()["ok"])
+            # saving a key already used by another profile is rejected too
+            set_active(base, "work")
+            app = create_app(load_config(base), config_path=base, base_config_path=base)
+            client2 = httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://testserver"
+            )
+            self.addAsyncCleanup(client2.aclose)
+            resp = await client2.post(
+                "/config/api/auth/login", json={"password": "secret123"}
+            )
+            client2.headers["authorization"] = "Bearer " + resp.json()["token"]
+            resp = await client2.post(
+                "/config/api/client-keys",
+                json={"client_keys": [{"key": "sk-shared-1", "name": "w"}]},
+            )
+            self.assertEqual(resp.status_code, 409)
+
     async def test_import_rejects_invalid_ui_preferences(self):
         import base64
 
