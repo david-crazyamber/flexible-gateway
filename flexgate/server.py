@@ -45,6 +45,7 @@ from flexgate.config_ui import (
     profiles_new,
     profiles_switch,
     stats_clear,
+    stats_day,
     stats_snapshot,
     ui_save,
 )
@@ -477,6 +478,7 @@ def create_app(
         Route("/config/api/discard", _admin_guarded(draft_discard), methods=["POST"]),
         Route("/config/api/ui", _admin_guarded(ui_save), methods=["POST"]),
         Route("/config/api/stats", _admin_guarded(stats_snapshot), methods=["GET"]),
+        Route("/config/api/stats/day", _admin_guarded(stats_day), methods=["GET"]),
         Route("/config/api/stats/clear", _admin_guarded(stats_clear), methods=["POST"]),
         Route("/config/api/client-keys", _admin_guarded(client_keys_list), methods=["GET"]),
         Route("/config/api/client-keys", _admin_guarded(client_keys_save), methods=["POST"]),

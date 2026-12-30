@@ -33,6 +33,7 @@ SUPPORTED_ROUTES = (
     "GET /v1/models",
     "GET /config",
     "GET /config/api/stats",
+    "GET /config/api/stats/day",
     "POST /config/api/stats/clear",
     "GET /config/api/profiles",
     "POST /config/api/profiles/switch",

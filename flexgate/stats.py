@@ -161,6 +161,40 @@ class StatsStore:
             ]
         return out
 
+    def day_hours(self, profile: str, pattern: str, day: str) -> dict:
+        """Hourly breakdown (UTC hours 0..23) for one route pattern on one UTC day."""
+        profile = self._pid(profile)
+        with db.connection(self.path) as conn:
+            rows = conn.execute(
+                "SELECT model, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
+                "FROM events WHERE profile_id = ? AND pattern = ? AND day = ? GROUP BY model ORDER BY COUNT(*) DESC",
+                [profile, pattern, day],
+            ).fetchall()
+            hour_rows = conn.execute(
+                "SELECT CAST(ts / 3600 AS INTEGER) % 24, model, COUNT(*), COALESCE(SUM(input_tokens),0), "
+                "COALESCE(SUM(output_tokens),0) FROM events WHERE profile_id = ? AND pattern = ? AND day = ? "
+                "GROUP BY 1, model",
+                [profile, pattern, day],
+            ).fetchall()
+        models = [
+            {"model": m, "requests": n, "input_tokens": i, "output_tokens": o}
+            for (m, n, i, o) in rows
+        ]
+        by_hour = {(int(h), m): (n, i, o) for (h, m, n, i, o) in hour_rows}
+        return {
+            "models": models,
+            "hours": [
+                {
+                    "hour": h,
+                    "models": [
+                        {"model": m["model"], **_day_counts(by_hour.get((h, m["model"])))}
+                        for m in models
+                    ],
+                }
+                for h in range(24)
+            ],
+        }
+
     def key_totals(self, profile: str = "") -> dict:
         profile = self._pid(profile)
         """Per-client-key totals for today, week, month and all time."""
@@ -193,9 +227,12 @@ class StatsStore:
 
     def snapshot(self, profile: str = "", extra_patterns: list[str] | None = None) -> dict:
         profile = self._pid(profile)
-        today, monday, month_start, month = _today_labels()
+        now = datetime.now(timezone.utc)
+        today, monday, month_start, month = _today_labels(now)
         week_days = _date_range(monday, today)
         month_days = _date_range(month_start, today)
+        recent_start = (now - timedelta(days=29)).strftime("%Y-%m-%d")
+        recent_days = _date_range(recent_start, today)
         with db.connection(self.path) as conn:
             observed = [
                 p for (p,) in conn.execute(
@@ -217,6 +254,10 @@ class StatsStore:
                 ),
                 "month": self._period(
                     profile, pattern, "pattern = ? AND day LIKE ?", [pattern, f"{month}-%"], month_days
+                ),
+                "recent": self._period(
+                    profile, pattern, "pattern = ? AND day >= ? AND day <= ?",
+                    [pattern, recent_start, today], recent_days,
                 ),
                 "all": self._period(profile, pattern, "pattern = ?", [pattern]),
             }

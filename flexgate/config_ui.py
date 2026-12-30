@@ -707,6 +707,16 @@ async def stats_snapshot(request: Request):
     return JSONResponse({"ok": True, "routes": routes, "keys": totals})
 
 
+async def stats_day(request: Request):
+    stats = getattr(request.app.state, "stats", None)
+    if stats is None:
+        return JSONResponse({"ok": True, "models": [], "hours": []})
+    pattern = request.query_params.get("pattern", "")
+    day = request.query_params.get("day", "")
+    profile = getattr(request.app.state, "profile", "")
+    return JSONResponse({"ok": True, **stats.day_hours(profile, pattern, day)})
+
+
 async def stats_clear(request: Request):
     body, err = await _json_request(request)
     if err:
@@ -1172,19 +1182,17 @@ box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:grab;user-select:none}
 .route-tok{font-size:11px;color:var(--dim);font-variant-numeric:tabular-nums}
 .nstat-row{display:flex;align-items:center;gap:6px;margin-top:6px;font-size:11px}
 .route-tok-label{color:var(--dim)}
-#stats-dialog{width:min(620px,94vw)}
-.stats-tabs{display:flex;gap:6px;margin-bottom:10px}
-.stats-tabs button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
-#stats-body{max-height:60vh;overflow:auto;font-size:12px}
-.stats-block{margin-bottom:14px}
+#stats-dialog{width:min(1000px,96vw)}
+.stats-controls{display:flex;gap:14px;align-items:center;margin-bottom:10px;font-size:12px}
+.stats-controls label{display:flex;align-items:center;gap:4px;cursor:pointer}
+.stats-hint{color:var(--dim);font-size:11px;margin-left:auto}
+#stats-body{max-height:70vh;overflow:auto;font-size:12px}
+.stats-block{margin-bottom:16px}
 .stats-pat{font-weight:600;margin-bottom:4px}
-.stat-chart{display:flex;gap:4px;margin-top:6px}
-.stat-yaxis{display:flex;flex-direction:column;justify-content:space-between;height:110px;font-size:9px;color:var(--dim);flex:none;text-align:right}
-.stat-plot{flex:1;display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--line)}
-.stat-col{flex:1;min-width:32px;display:flex;flex-direction:column}
-.stat-bars{height:110px;display:flex;align-items:flex-end;justify-content:center;gap:1px}
-.stat-vbar{width:8px;border-radius:2px 2px 0 0;display:block}
-.stat-xlabel{font-size:9px;color:var(--dim);text-align:center;padding:2px 0;white-space:nowrap}
+.stat-svg{display:block;width:100%;height:auto;cursor:grab;user-select:none;touch-action:none}
+.stat-svg:active{cursor:grabbing}
+.stat-axis-label{font-size:10px;fill:var(--dim)}
+.stat-line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round;pointer-events:stroke}
 .stat-legend{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px;font-size:11px;color:var(--dim)}
 .stat-swatch{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:4px}
 .stat-tip{position:fixed;z-index:1000;background:var(--fg);color:var(--bg);padding:8px 12px;border-radius:6px;pointer-events:none;font-size:11px;line-height:1.7}
@@ -1401,15 +1409,15 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
 
 <dialog id="stats-dialog">
   <h3 id="stats-title">统计</h3>
-  <div class="stats-tabs" id="stats-tabs"></div>
+  <div class="stats-controls">
+    <label><input type="checkbox" id="stats-show-tokens" checked> 调用量（折线）</label>
+    <label><input type="checkbox" id="stats-show-requests" checked> 调用次数（柱状）</label>
+    <span class="stats-hint">滚轮/捏合缩放 · 拖动平移 · 点某天背景看小时详情</span>
+  </div>
   <div id="stats-body"></div>
   <div id="stats-tip" class="stat-tip" hidden>
     <div class="stat-tip-date" id="stats-tip-date"></div>
-    <table>
-      <tr><td>模型</td><td id="stats-tip-model"></td></tr>
-      <tr><td>调用次数</td><td id="stats-tip-count"></td></tr>
-      <tr><td>tokens</td><td id="stats-tip-tokens"></td></tr>
-    </table>
+    <div id="stats-tip-body"></div>
   </div>
   <div class="frow">
     <button id="stats-clear" type="button" class="dlg-danger">清空统计数据</button>
@@ -1449,6 +1457,7 @@ const state = {raw: null, providers: [], graph: {routes: [], models: []},
   testingModels: new Set(), epResults: {}, epTesting: new Set(), routeTesting: new Set(),
   autoLaid: true, dirtyProviders: false, dirtyRoutes: false,
   pendingProviders: false, pendingRoutes: false, globalTesting: false, stats: {}, statsMode: null,
+  statsShow: {tokens: true, requests: true}, statsDay: null,
   autoUsage: {}, autoLast: {}};
 let idSeq = 0;
 function nextId(prefix){ return prefix + (++idSeq); }
@@ -1868,30 +1877,90 @@ function routeTodayTokens(pattern){
   const s = routeStatsOf(pattern);
   return s ? fmtTokens(s.today.input_tokens + s.today.output_tokens) : '0';
 }
-function statsPeriods(){ return state.statsMode && state.statsMode.pattern !== null ? ['today', 'week'] : ['today', 'week', 'month']; }
-function statsPeriodLabel(p){ return ({today:'当天', week:'本周', month:'当月'})[p]; }
 const STATS_COLORS = ['#2563eb','#0f9d58','#d97706','#9333ea','#dc2626','#0891b2','#65a30d','#db2777'];
-function statsChart(d){
-  const models = (d.models || []).map(m => m.model);
-  const color = {};
-  models.forEach((m, i) => { color[m] = STATS_COLORS[i % STATS_COLORS.length]; });
+const STATS_W = 900, STATS_H = 224, STATS_X0 = 56, STATS_X1 = 844, STATS_Y0 = 10, STATS_Y1 = 190;
+function statsTrendChart(d, idx, pat){
+  const show = state.statsShow, isHour = !!state.statsDay, m = isHour ? {from: 0, to: 23} : state.statsMode;
   const days = d.days || [];
-  let maxRaw = 0;
-  days.forEach(x => (x.models || []).forEach(m => { maxRaw = Math.max(maxRaw, m.input_tokens + m.output_tokens); }));
-  const scaleMax = maxRaw || 1;
-  const legend = models.map(m => `<span class="stat-legend-item"><span class="stat-swatch" style="background:${color[m]}"></span>${esc(m)}</span>`).join('');
-  const cols = days.map(x => {
-    const bars = (x.models || []).map(m => {
-      const tok = m.input_tokens + m.output_tokens;
-      const h = tok > 0 ? Math.max(2, Math.round(tok * 100 / scaleMax)) : 0;
-      return `<span class="stat-vbar" style="height:${h}%;background:${color[m.model]}" ` +
-        `data-date="${x.day}" data-model="${esc(m.model)}" data-count="${m.requests}" ` +
-        `data-tokens="${fmtTokens(tok)}（in ${fmtTokens(m.input_tokens)} / out ${fmtTokens(m.output_tokens)}）"></span>`;
-    }).join('');
-    return `<div class="stat-col"><div class="stat-bars">${bars}</div><div class="stat-xlabel">${x.day.slice(5)}</div></div>`;
-  }).join('');
-  return `<div class="stat-chart"><div class="stat-yaxis"><span>${fmtTokens(maxRaw)}</span><span>0</span></div><div class="stat-plot">${cols}</div></div>` +
-    (legend ? `<div class="stat-legend">${legend}</div>` : '');
+  const models = (d.models || []).map(x => x.model);
+  const color = {};
+  (d.colorModels || models).forEach((mm, i) => { color[mm] = STATS_COLORS[i % STATS_COLORS.length]; });
+  const span = m.to - m.from + 1;
+  const dayW = (STATS_X1 - STATS_X0) / span;
+  const xOf = i => STATS_X0 + (i - m.from) * dayW;
+  const first = Math.max(0, Math.floor(m.from)), last = Math.min(days.length - 1, Math.ceil(m.to));
+  const bandH = STATS_Y1 - STATS_Y0;
+  let maxTok = 0, maxReq = 0;
+  for (let i = first; i <= last; i++){
+    (days[i].models || []).forEach(mm => {
+      maxTok = Math.max(maxTok, mm.input_tokens + mm.output_tokens);
+      maxReq = Math.max(maxReq, mm.requests);
+    });
+  }
+  const tokScale = maxTok || 1, reqScale = maxReq || 1;
+  const yTok = v => STATS_Y1 - v / tokScale * bandH;
+  const yReq = v => STATS_Y1 - v / reqScale * bandH;
+  let bands = '', bars = '', lines = '', dots = '', labels = '';
+  const step = Math.max(1, Math.ceil(span / 8));
+  for (let i = first; i <= last; i++){
+    const x0 = Math.max(STATS_X0, xOf(i)), x1 = Math.min(STATS_X1, xOf(i + 1));
+    const row = days[i];
+    if (x1 > x0) bands += `<rect class="stat-band" data-day="${row.day}" x="${x0.toFixed(1)}" y="${STATS_Y0}" width="${(x1 - x0).toFixed(1)}" height="${bandH}" fill="rgba(148,163,184,${i % 2 ? .16 : .06})"/>`;
+    if ((i - first) % step === 0) labels += `<text class="stat-axis-label" x="${((xOf(i) + xOf(i + 1)) / 2).toFixed(1)}" y="${STATS_Y1 + 14}" text-anchor="middle">${row.label || row.day.slice(5)}</text>`;
+    if (show.requests){
+      const list = (row.models || []).filter(mm => mm.requests > 0);
+      if (list.length){
+        const bw = Math.max(2, Math.min(9, dayW * 0.6 / list.length));
+        let bx = xOf(i) + (dayW - (bw * list.length + list.length - 1)) / 2;
+        list.forEach(mm => {
+          const h = Math.max(1, mm.requests / reqScale * bandH);
+          bars += `<rect class="stat-bar" x="${bx.toFixed(1)}" y="${(STATS_Y1 - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" fill="${color[mm.model] || '#888'}" opacity=".75"/>`;
+          bx += bw + 1;
+        });
+      }
+    }
+  }
+  if (show.tokens){
+    models.forEach(mm => {
+      const pts = [];
+      for (let i = first; i <= last; i++){
+        const row = (days[i].models || []).find(x => x.model === mm);
+        const v = row ? row.input_tokens + row.output_tokens : 0;
+        const cx = xOf(i) + dayW / 2, cy = yTok(v);
+        pts.push(cx.toFixed(1) + ',' + cy.toFixed(1));
+        dots += `<circle class="stat-dot" cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="2.2" fill="${color[mm]}"/>`;
+      }
+      lines += `<polyline class="stat-line" stroke="${color[mm]}" points="${pts.join(' ')}"/>`;
+    });
+  }
+  const ylabels =
+    `<text class="stat-axis-label" x="${STATS_X0 - 6}" y="${STATS_Y0 + 9}" text-anchor="end">tokens ${fmtTokens(maxTok)}</text>` +
+    `<text class="stat-axis-label" x="${STATS_X0 - 6}" y="${STATS_Y1}" text-anchor="end">0</text>` +
+    `<text class="stat-axis-label" x="${STATS_X1 + 6}" y="${STATS_Y0 + 9}" text-anchor="start">次 ${maxReq}</text>` +
+    `<text class="stat-axis-label" x="${STATS_X1 + 6}" y="${STATS_Y1}" text-anchor="start">0</text>`;
+  const legend = `<div class="stat-legend"><span>左轴：调用量 tokens（折线）</span><span>右轴：调用次数（柱状）</span>` +
+    models.map(mm => `<span class="stat-legend-item"><span class="stat-swatch" style="background:${color[mm]}"></span>${esc(mm)}</span>`).join('') + `</div>`;
+  return `<svg class="stat-svg" viewBox="0 0 ${STATS_W} ${STATS_H}" data-pat="${esc(pat)}" data-mode="${isHour ? 'hour' : 'day'}">` +
+    `<defs><clipPath id="stat-clip-${idx}"><rect x="${STATS_X0}" y="${STATS_Y0}" width="${STATS_X1 - STATS_X0}" height="${bandH}"/></clipPath></defs>` +
+    ylabels + `<g clip-path="url(#stat-clip-${idx})">${bands}${bars}${lines}${dots}</g>` +
+    `<line x1="${STATS_X0}" y1="${STATS_Y1}" x2="${STATS_X1}" y2="${STATS_Y1}" stroke="var(--line)"/>` + labels + `</svg>` + legend;
+}
+function statsZoom(f, anchor){
+  const m = state.statsMode; if (!m) return;
+  const span = m.to - m.from + 1;
+  const ns = Math.min(30, Math.max(1, span * f));
+  let from = anchor - (anchor - m.from) / span * ns;
+  if (from < 0) from = 0;
+  if (from + ns - 1 > 29) from = 29 - ns + 1;
+  m.from = from; m.to = from + ns - 1;
+  renderStatsDialog();
+}
+function statsPan(df){
+  const m = state.statsMode; if (!m) return;
+  const span = m.to - m.from + 1;
+  const from = Math.max(0, Math.min(30 - span, m.from + df));
+  m.from = from; m.to = from + span - 1;
+  renderStatsDialog();
 }
 function statsKeyLines(rows){
   if (!rows || !rows.length) return '';
@@ -1899,30 +1968,81 @@ function statsKeyLines(rows){
     `${esc(k.key)} · ${k.requests} 次 · ${fmtTokens(k.input_tokens + k.output_tokens)} tokens（in ${fmtTokens(k.input_tokens)} / out ${fmtTokens(k.output_tokens)}）`
   ).join('<br>') + `</div>`;
 }
+function renderStatsDayDialog(){
+  const sd = state.statsDay;
+  const title = `${esc(sd.pattern)} · ${esc(sd.day)} 按小时（UTC）`;
+  $('#stats-clear').hidden = true;
+  if (sd.loading || !sd.data){
+    $('#stats-body').innerHTML = `<div class="stats-block"><div class="stats-pat">${title}</div><div class="dim">加载中…</div></div><button type="button" id="stats-day-back">← 返回</button>`;
+    $('#stats-day-back').onclick = closeStatsDay;
+    return;
+  }
+  const s = state.stats[sd.pattern] || {};
+  const baseModels = (s.recent && s.recent.models ? s.recent.models : []).map(m => m.model);
+  const rows = sd.data.hours.map(h => ({
+    day: String(h.hour).padStart(2, '0') + ':00',
+    label: String(h.hour).padStart(2, '0'),
+    models: h.models || []
+  }));
+  sd.rows = rows;
+  $('#stats-body').innerHTML = `<div class="stats-block"><div class="stats-pat">${title} <button type="button" id="stats-day-back">← 返回</button></div>` +
+    statsTrendChart({days: rows, models: sd.data.models || [], colorModels: baseModels}, 0, sd.pattern) + `</div>`;
+  $('#stats-day-back').onclick = closeStatsDay;
+}
+async function openStatsDay(pat, day){
+  state.statsDay = {pattern: pat, day: day, loading: true, data: null};
+  renderStatsDialog();
+  const r = await api('/config/api/stats/day?pattern=' + encodeURIComponent(pat) + '&day=' + encodeURIComponent(day));
+  const sd = state.statsDay;
+  if (!sd || sd.day !== day || sd.pattern !== pat) return;
+  if (!r.ok || !r.hours){
+    state.statsDay = null;
+    renderStatsDialog();
+    showStatus('获取当天详情失败：' + ((r && r.error) || '未知错误'), true);
+    return;
+  }
+  sd.loading = false;
+  sd.data = r;
+  renderStatsDialog();
+}
+function closeStatsDay(){
+  state.statsDay = null;
+  renderStatsDialog();
+}
 function renderStatsDialog(){
   const mode = state.statsMode;
   if (!mode) return;
-  $('#stats-tabs').innerHTML = statsPeriods().map(p =>
-    `<button type="button" class="${p === mode.period ? 'active' : ''}" data-act="stats-period" data-period="${p}">${statsPeriodLabel(p)}</button>`
-  ).join('');
+  if (state.statsDay){
+    renderStatsDayDialog();
+    $('#stats-tip').hidden = true;
+    return;
+  }
+  $('#stats-title').textContent = mode.pattern !== null ? '路由统计：' + mode.pattern : '全部路由统计';
   $('#stats-clear').hidden = mode.pattern !== null;
   const patterns = mode.pattern !== null ? [mode.pattern] : Object.keys(state.stats);
-  const html = patterns.map(pat => {
+  const html = patterns.map((pat, idx) => {
     const s = state.stats[pat];
-    const d = s && s[mode.period];
+    const d = s && s.recent;
     if (!d) return '';
-    return `<div class="stats-block"><div class="stats-pat">${esc(pat)} <span class="dim">· ${d.requests} 次 · ${fmtTokens(d.input_tokens + d.output_tokens)} tokens（in ${fmtTokens(d.input_tokens)} / out ${fmtTokens(d.output_tokens)}）</span></div>${statsChart(d)}${statsKeyLines(d.keys)}</div>`;
+    const days = d.days || [];
+    const f = Math.max(0, Math.floor(mode.from)), t = Math.min(days.length - 1, Math.ceil(mode.to));
+    let req = 0, inp = 0, out = 0;
+    for (let i = f; i <= t; i++) (days[i].models || []).forEach(mm => { req += mm.requests; inp += mm.input_tokens; out += mm.output_tokens; });
+    return `<div class="stats-block"><div class="stats-pat">${esc(pat)} <span class="dim">· 可见 ${req} 次 · ${fmtTokens(inp + out)} tokens（in ${fmtTokens(inp)} / out ${fmtTokens(out)}）</span></div>${statsTrendChart(d, idx, pat)}</div>`;
   }).join('');
-  const keyRows = mode.pattern === null ? ((state.statsKeys || {})[mode.period] || []) : [];
+  const keyRows = mode.pattern === null ? ((state.statsKeys || {}).all || []) : [];
   const keyBlock = keyRows.length
-    ? `<div class="stats-block"><div class="stats-pat">按 API key 合计</div>${statsKeyLines(keyRows)}</div>`
+    ? `<div class="stats-block"><div class="stats-pat">按 API key 合计（全部时间）</div>${statsKeyLines(keyRows)}</div>`
     : '';
   $('#stats-body').innerHTML = (keyBlock + html) || '<div class="dim">暂无统计数据</div>';
   $('#stats-tip').hidden = true;
 }
 function openStats(pattern){
-  state.statsMode = {pattern: pattern === undefined ? null : pattern, period: 'today'};
+  state.statsDay = null;
+  state.statsMode = {pattern: pattern === undefined ? null : pattern, from: 23, to: 29};
   $('#stats-title').textContent = state.statsMode.pattern !== null ? '路由统计：' + state.statsMode.pattern : '全部路由统计';
+  $('#stats-show-tokens').checked = state.statsShow.tokens;
+  $('#stats-show-requests').checked = state.statsShow.requests;
   renderStatsDialog();
   $('#stats-dialog').showModal();
 }
@@ -1937,6 +2057,7 @@ async function clearStats(){
   if (!r.ok){ showStatus('清空统计失败：' + (r.error || '未知错误'), true); return; }
   await loadStats();
   renderRoutes();
+  state.statsDay = null;
   if ($('#stats-dialog').open) renderStatsDialog();
   showStatus('统计已清空');
 }
@@ -1958,7 +2079,6 @@ document.addEventListener('click', e => {
   else if (act === 'test-endpoint') testEndpoint(b.dataset.id);
   else if (act === 'test-route') testRoute(b.dataset.id);
   else if (act === 'route-stats'){ const r = state.graph.routes.find(x => x.id === b.dataset.id); openStats(r ? r.pattern : ''); }
-  else if (act === 'stats-period'){ state.statsMode.period = b.dataset.period; renderStatsDialog(); }
   else if (act === 'move-up') moveModel(b.dataset.id, -1);
   else if (act === 'move-down') moveModel(b.dataset.id, 1);
   else if (act === 'strategy-help'){
@@ -2775,14 +2895,70 @@ $('#apply-routes').onclick = applyRoutes;
 $('#global-stats').onclick = () => openStats();
 $('#stats-clear').onclick = clearStats;
 $('#stats-close').onclick = () => { $('#stats-tip').hidden = true; $('#stats-dialog').close(); };
+$('#stats-show-tokens').onchange = e => { state.statsShow.tokens = e.target.checked; renderStatsDialog(); };
+$('#stats-show-requests').onchange = e => { state.statsShow.requests = e.target.checked; renderStatsDialog(); };
+let statsDrag = null, statsSuppressClick = false;
+$('#stats-body').addEventListener('wheel', e => {
+  const svg = e.target.closest && e.target.closest('svg.stat-svg');
+  const m = state.statsMode;
+  if (!svg || !m || svg.dataset.mode !== 'day') return;
+  e.preventDefault();
+  if (Math.abs(e.deltaX) > Math.abs(e.deltaY)){ statsPan(e.deltaX * (m.to - m.from + 1) / 240); return; }
+  const rect = svg.getBoundingClientRect();
+  const px = (e.clientX - rect.left) / rect.width * STATS_W;
+  const span = m.to - m.from + 1;
+  const anchor = Math.min(m.to, Math.max(m.from, m.from + (px - STATS_X0) / (STATS_X1 - STATS_X0) * span));
+  statsZoom(Math.exp(e.deltaY * 0.002), anchor);
+}, {passive: false});
+$('#stats-body').addEventListener('pointerdown', e => {
+  const svg = e.target.closest && e.target.closest('svg.stat-svg');
+  if (!svg || svg.dataset.mode !== 'day') return;
+  statsDrag = {x: e.clientX, moved: false};
+  e.preventDefault();
+});
+window.addEventListener('pointermove', e => {
+  if (!statsDrag || !state.statsMode) return;
+  const svg = $('#stats-body svg.stat-svg');
+  if (!svg){ statsDrag = null; return; }
+  const span = state.statsMode.to - state.statsMode.from + 1;
+  const dayPx = svg.getBoundingClientRect().width * (STATS_X1 - STATS_X0) / STATS_W / span;
+  const dx = e.clientX - statsDrag.x;
+  if (Math.abs(dx) < 2 || !dayPx) return;
+  statsDrag.x = e.clientX;
+  statsDrag.moved = true;
+  statsPan(-dx / dayPx);
+});
+window.addEventListener('pointerup', () => {
+  if (statsDrag && statsDrag.moved) statsSuppressClick = true;
+  statsDrag = null;
+});
+$('#stats-body').addEventListener('click', e => {
+  if (statsSuppressClick){ statsSuppressClick = false; return; }
+  if (state.statsDay) return;
+  const band = e.target.closest && e.target.closest('.stat-band');
+  const svg = e.target.closest && e.target.closest('svg.stat-svg');
+  if (!band || !svg || !band.dataset.day) return;
+  openStatsDay(svg.dataset.pat, band.dataset.day);
+});
 $('#stats-body').addEventListener('mousemove', e => {
-  const bar = e.target.closest && e.target.closest('.stat-vbar');
   const tip = $('#stats-tip');
-  if (!bar || !bar.dataset.model){ tip.hidden = true; return; }
-  $('#stats-tip-date').textContent = bar.dataset.date;
-  $('#stats-tip-model').textContent = bar.dataset.model;
-  $('#stats-tip-count').textContent = bar.dataset.count + ' 次';
-  $('#stats-tip-tokens').textContent = bar.dataset.tokens;
+  const svg = !statsDrag && e.target.closest && e.target.closest('svg.stat-svg');
+  if (!svg){ tip.hidden = true; return; }
+  const isHour = svg.dataset.mode === 'hour';
+  const m = isHour ? {from: 0, to: 23} : state.statsMode;
+  const rect = svg.getBoundingClientRect();
+  const px = (e.clientX - rect.left) / rect.width * STATS_W;
+  const span = m.to - m.from + 1;
+  const idx = Math.floor(m.from + (px - STATS_X0) / (STATS_X1 - STATS_X0) * span);
+  const s = state.stats[svg.dataset.pat];
+  const d = isHour
+    ? (state.statsDay && state.statsDay.rows && state.statsDay.rows[idx])
+    : (s && s.recent && s.recent.days && s.recent.days[idx]);
+  if (px < STATS_X0 || px > STATS_X1 || !d){ tip.hidden = true; return; }
+  $('#stats-tip-date').textContent = isHour ? state.statsDay.day + ' ' + d.day + '（UTC）' : d.day;
+  $('#stats-tip-body').innerHTML = '<table>' + (d.models || []).map(mm =>
+    `<tr><td>${esc(mm.model)}</td><td>${mm.requests} 次</td><td>${fmtTokens(mm.input_tokens + mm.output_tokens)} tokens</td></tr>`
+  ).join('') + '</table>';
   tip.hidden = false;
   tip.style.left = Math.max(4, Math.min(e.clientX + 12, window.innerWidth - tip.offsetWidth - 8)) + 'px';
   tip.style.top = (e.clientY + 14) + 'px';

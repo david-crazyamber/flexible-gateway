@@ -86,6 +86,12 @@ class StatsStoreTests(unittest.TestCase):
         self.assertEqual(entry["today"]["days"][0]["day"], today)
         self.assertEqual(len(entry["week"]["days"]), now.isocalendar()[2])
         self.assertEqual(len(entry["month"]["days"]), now.day)
+        self.assertEqual(len(entry["recent"]["days"]), 30)
+        self.assertEqual(entry["recent"]["days"][-1]["day"], today)
+        self.assertEqual(
+            entry["recent"]["days"][0]["day"], (now - timedelta(days=29)).strftime("%Y-%m-%d")
+        )
+        self.assertEqual(entry["recent"]["requests"], 1)
 
     def test_week_aggregates_iso_monday_to_today(self):
         now = datetime.now(timezone.utc)
@@ -137,6 +143,28 @@ class StatsStoreTests(unittest.TestCase):
         self.assertEqual(models[0]["requests"], 2)
         self.assertEqual(models[0]["input_tokens"], 10)
         self.assertEqual(models[1]["model"], "m1")
+
+    def test_day_hours_breakdown(self):
+        day = "2026-12-20"
+        base = int(datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc).timestamp())
+        self._insert(day, model="m1", inp=1, out=2, ts=base + 3 * 3600)
+        self._insert(day, model="m1", inp=4, out=6, ts=base + 3 * 3600 + 30)
+        self._insert(day, model="m2", inp=10, out=1, ts=base + 23 * 3600)
+        self._insert("2026-12-21", model="m1", inp=99, out=99, ts=base + 86400)
+        self._insert(day, pattern="^other", model="m3", inp=50, out=50, ts=base)
+        out = self.store.day_hours("", "^claude-sonnet", day)
+        self.assertEqual(len(out["hours"]), 24)
+        self.assertEqual([m["model"] for m in out["models"]], ["m1", "m2"])
+        self.assertEqual(out["hours"][3]["models"][0], {
+            "model": "m1", "requests": 2, "input_tokens": 5, "output_tokens": 8,
+        })
+        self.assertEqual(out["hours"][3]["models"][1], {
+            "model": "m2", "requests": 0, "input_tokens": 0, "output_tokens": 0,
+        })
+        self.assertEqual(out["hours"][23]["models"][1], {
+            "model": "m2", "requests": 1, "input_tokens": 10, "output_tokens": 1,
+        })
+        self.assertEqual(out["hours"][0]["models"][0]["requests"], 0)
 
     def test_clear_empties_but_keeps_file(self):
         self._insert(datetime.now(timezone.utc).strftime("%Y-%m-%d"))
@@ -278,6 +306,21 @@ class StatsEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["today"]["days"][0]["models"][0]["model"], "m1")
         self.assertEqual(entry["today"]["days"][0]["models"][0]["output_tokens"], 4)
 
+    async def test_day_hours_endpoint(self):
+        self.app.state.stats.record("^claude-sonnet", "m1", 3, 4)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        resp = await self.client.get(f"/config/api/stats/day?pattern=^claude-sonnet&day={today}")
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["hours"]), 24)
+        total = sum(m["requests"] for h in body["hours"] for m in h["models"])
+        self.assertEqual(total, 1)
+        other = await self.client.get(f"/config/api/stats/day?pattern=^other&day={today}")
+        self.assertEqual(
+            sum(m["requests"] for h in other.json()["hours"] for m in h["models"]), 0
+        )
+
     async def test_clear_requires_json_and_zeroes(self):
         self.app.state.stats.record("^claude-sonnet", "m1", 3, 4)
         resp = await self.client.post("/config/api/stats/clear", content=b"{}")
@@ -297,6 +340,8 @@ class StatsEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/config/api/stats", resp.text)
         self.assertIn('id="stats-dialog"', resp.text)
         self.assertIn('id="global-stats"', resp.text)
+        self.assertIn('id="stats-show-tokens"', resp.text)
+        self.assertIn('id="stats-show-requests"', resp.text)
 
     async def test_snapshot_scoped_to_current_profile(self):
         self.app.state.stats.record("^claude-sonnet", "m1", 3, 4)
