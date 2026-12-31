@@ -226,6 +226,25 @@ class ProfileEndpointTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(got["name"], "friend")
         self.assertFalse(got["active"])
         self.assertIsInstance(got["id"], int)
+
+    async def test_export_plaintext_json_roundtrip(self):
+        resp = await self.client.post(
+            "/config/api/profiles/export", json={"name": "default"}
+        )
+        body = resp.json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["filename"], "default.json")
+        import json
+
+        exported = json.loads(base64.b64decode(body["data_b64"]))
+        self.assertEqual(exported["profile_name"], "default")
+        for pw in ("", "anything"):
+            resp = await self.client.post(
+                "/config/api/profiles/import",
+                json={"name": f"friend{pw}", "password": pw, "data_b64": body["data_b64"]},
+            )
+            self.assertTrue(resp.json()["ok"])
+
     async def test_import_wrong_password_rejected(self):
         resp = await self.client.post(
             "/config/api/profiles/export",

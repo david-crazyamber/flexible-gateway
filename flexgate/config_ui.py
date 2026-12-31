@@ -862,9 +862,9 @@ async def profiles_export(request: Request):
     if not isinstance(body, dict):
         return _fail("body must be a JSON object")
     name = body.get("name")
-    password = body.get("password")
-    if not isinstance(name, str) or not isinstance(password, str) or not password:
-        return _fail("'name' and a non-empty 'password' are required")
+    password = body.get("password") or ""
+    if not isinstance(name, str) or not isinstance(password, str):
+        return _fail("'name' and 'password' are required")
     base = _base_path(request)
     if not base:
         return _fail("server was started without a config path", 500)
@@ -883,13 +883,19 @@ async def profiles_export(request: Request):
     payload["profile_id"] = db.profile_id(base, name)
     payload["format_version"] = EXPORT_VERSION
     payload["exported_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-    try:
-        data = encrypt_profile(payload, password)
-    except Exception as exc:
-        return _fail(f"failed to encrypt: {exc}", 500)
+    if password:
+        try:
+            data = encrypt_profile(payload, password)
+        except Exception as exc:
+            return _fail(f"failed to encrypt: {exc}", 500)
+        filename = f"{name}.flexgate-profile"
+    else:
+        # empty password = plaintext JSON backup (import reads it as YAML too)
+        data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        filename = f"{name}.json"
     return JSONResponse({
         "ok": True,
-        "filename": f"{name}.flexgate-profile",
+        "filename": filename,
         "data_b64": base64.b64encode(data).decode("ascii"),
     })
 
@@ -1321,7 +1327,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
   <div id="pd-import" hidden>
     <label>名称（留空则用导出文件里的名字）</label>
     <input id="pd-import-name" type="text" spellcheck="false" autocomplete="off">
-    <label>密码（解密 .flexgate-profile；明文 YAML 随便填）</label>
+    <label>密码（解密 .flexgate-profile；明文 YAML/JSON 随便填）</label>
     <input id="pd-import-password" type="password" autocomplete="off">
     <label>文件（.flexgate-profile 或明文 .yaml）</label>
     <input id="pd-import-file" type="file" accept=".flexgate-profile,.yaml,.yml">
@@ -1329,7 +1335,7 @@ box-shadow:none;opacity:.55;cursor:not-allowed}
   <div id="pd-export" hidden>
     <label>导出哪个 profile</label>
     <select id="pd-export-select"></select>
-    <label>密码（导入方凭同一密码解密）</label>
+    <label>密码（导入方凭同一密码解密；留空则导出明文 JSON，含 API key）</label>
     <input id="pd-export-password" type="password" autocomplete="off">
     <label>再输一遍密码</label>
     <input id="pd-export-password2" type="password" autocomplete="off">
@@ -3045,14 +3051,13 @@ $('#pd-ok').onclick = async () => {
     showStatus('已导入 profile：' + r.name + '（在右上角下拉切换）');
   } else {
     const p1 = $('#pd-export-password').value, p2 = $('#pd-export-password2').value;
-    if (!p1){ await uiAlert('请输入密码'); return; }
     if (p1 !== p2){ await uiAlert('两次密码不一致'); return; }
     const r = await api('/config/api/profiles/export', {name: $('#pd-export-select').value, password: p1});
     if (!r.ok){ await uiAlert('导出失败：' + (r.error || '')); return; }
     const bin = atob(r.data_b64);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const blob = new Blob([bytes], {type:'application/octet-stream'});
+    const blob = new Blob([bytes], {type: r.filename.endsWith('.json') ? 'application/json' : 'application/octet-stream'});
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob); a.download = r.filename;
     a.click(); URL.revokeObjectURL(a.href);
