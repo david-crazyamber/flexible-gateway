@@ -466,9 +466,15 @@ async def handle_pool_request(
     last_error: JSONResponse | None = None
     pacing_budget = sched_cfg.max_delay_seconds
 
+    # A 400 is usually model-specific (context too long, unsupported field), so
+    # a pool tries the next model instead of returning it; the key itself is
+    # healthy and is not penalized.
+    rejected_models: set[tuple[str, str]] = set()
     for step, cand in enumerate(plan.candidates):
         provider = cand.provider
         entry = cand.entry
+        if (provider.name, cand.model) in rejected_models:
+            continue
         upstream_client = await get_upstream_client(client, provider)
         if step > 0:
             logger.warning(
@@ -523,6 +529,14 @@ async def handle_pool_request(
             if not retryable:
                 if not isinstance(resp, StreamingResponse):
                     scheduler.mark_inflight_end(provider, entry)
+                if resp.status_code == 400:
+                    rejected_models.add((provider.name, cand.model))
+                    last_error = resp
+                    logger.warning(
+                        "Pool %s: %s rejected request with 400; trying next model",
+                        route.pattern.pattern, cand.label,
+                    )
+                    continue
                 logger.info(
                     "Pool %s: served by %s (%s)",
                     route.pattern.pattern, cand.label, _mask_key(entry.key),
@@ -538,6 +552,14 @@ async def handle_pool_request(
             finally:
                 scheduler.mark_inflight_end(provider, entry)
             if not retryable:
+                if resp.status_code == 400:
+                    rejected_models.add((provider.name, cand.model))
+                    last_error = resp
+                    logger.warning(
+                        "Pool %s: %s rejected request with 400; trying next model",
+                        route.pattern.pattern, cand.label,
+                    )
+                    continue
                 if resp.status_code == 200:
                     scheduler.record_pool_success(sched_cfg, plan, cand, usage_obs)
                     if record is not None:

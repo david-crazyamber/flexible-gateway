@@ -984,6 +984,57 @@ class PoolRoutingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(r_xh.status_code, 200)
                     self.assertEqual(captured_bodies[-1]["output_config"]["effort"], "max")
 
+    async def _post_pool_with_rejections(self, reject_models: set[str]):
+        import time as _time
+        cfg = self._build_pool_config()
+        cfg.routes[0].strategy = "failover"
+        calls: list[tuple[str, str]] = []
+
+        def upstream(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            calls.append((request.url.host, body["model"]))
+            if body["model"] in reject_models:
+                return httpx.Response(400, json={
+                    "type": "error", "error": {"type": "invalid_request_error", "message": "invalid input"},
+                })
+            return httpx.Response(200, json={
+                "type": "message",
+                "content": [{"type": "text", "text": "ok"}],
+                "usage": {"input_tokens": 10, "output_tokens": 2},
+            })
+
+        async def fake_usage(client, provider, entry, index, timeout):
+            now = _time.time()
+            q = QuotaInfo(
+                five_hour=WindowQuota(90.0, now + 3 * 3600.0, 5.0),
+                weekly=WindowQuota(90.0, now + 3 * 86400.0),
+            )
+            return UsageResult(provider.name, f"key #{index + 1}", "mock", True, quota=q, index=index)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as proxy_client:
+            with patch("flexgate.server.httpx.AsyncClient", return_value=proxy_client):
+                app = create_app(cfg)
+            app.state.client = proxy_client
+            app.state.config = cfg
+            app.state.scheduler = QuotaScheduler(usage_fetcher=fake_usage)
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local") as client:
+                r = await client.post("/v1/messages", json={
+                    "model": "pro-model",
+                    "messages": [{"role": "user", "content": "hi"}],
+                })
+        return r, calls
+
+    async def test_pool_400_falls_back_to_next_model_without_penalizing_key(self):
+        r, calls = await self._post_pool_with_rejections({"k3.1-pro"})
+        self.assertEqual(r.status_code, 200)
+        # k3.1-pro has two keys, but a 400 is model-specific: try it once, then switch models.
+        self.assertEqual([m for _, m in calls], ["k3.1-pro", "glm-5.4"])
+
+    async def test_pool_all_400_returns_the_400(self):
+        r, calls = await self._post_pool_with_rejections({"k3.1-pro", "glm-5.4", "deepseek-flash"})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("invalid input", r.text)
+
     def test_pool_equal_targets_rotate_instead_of_starving_later_models(self):
         # Several models on the same provider/key share one quota score; fresh
         # sessions must rotate through them instead of pinning target #1.
