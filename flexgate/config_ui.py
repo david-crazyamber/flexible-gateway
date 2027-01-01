@@ -643,6 +643,15 @@ def _sanitize_ui(value: object) -> dict | None:
         if canvas is None:
             return None
         ui["canvas"] = canvas
+    if "collapsed_providers" in value:
+        names = value.get("collapsed_providers")
+        if (
+            not isinstance(names, list)
+            or len(names) > 5000
+            or not all(isinstance(n, str) for n in names)
+        ):
+            return None
+        ui["collapsed_providers"] = list(dict.fromkeys(names))
     return ui
 
 
@@ -674,6 +683,11 @@ async def ui_save(request: Request):
         if canvas is None:
             return _fail("'canvas' must be {'routes': [...], 'models': [...]} with numeric x/y")
         ui["canvas"] = canvas
+    if "collapsed_providers" in body:
+        names = body.get("collapsed_providers")
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            return _fail("'collapsed_providers' must be a list of provider names")
+        ui["collapsed_providers"] = list(dict.fromkeys(names))
     try:
         db.set_pref(path, _profile_of(path), "ui", ui)
     except Exception as exc:
@@ -1182,6 +1196,13 @@ box-shadow:0 2px 8px rgba(0,0,0,.08);cursor:grab;user-select:none}
 .mcheck .res-ok,.mcheck .res-bad,.mcheck .res-idle{margin-top:0;font-size:11px}
 .mcheck .res-idle{color:var(--dim)}
 .cnode.model.off{background:var(--off);opacity:.75}
+.cnode.model .pdis-line{display:none}
+.cnode.model.pdis{min-width:0;padding:5px 10px}
+.cnode.model.pdis>*:not(.pdis-line){display:none}
+.cnode.model.pdis .pdis-line{display:block;white-space:nowrap;font-size:12px;color:var(--dim)}
+.eye-btn{display:inline-flex;align-items:center;padding:2px 6px}
+.pgroup.off .pgroup-name,.pgroup.off .pitem-name{color:var(--dim);text-decoration:line-through}
+.pgroup.collapsed .pgroup-meta,.pgroup.collapsed .pitem-wrap{display:none}
 .node-head{display:flex;align-items:center;gap:6px;margin-bottom:6px}
 .node-head b{font-size:12px;color:var(--dim);font-weight:600}
 .node-head .spacer{flex:1}
@@ -1464,7 +1485,7 @@ const state = {raw: null, providers: [], graph: {routes: [], models: []},
   autoLaid: true, dirtyProviders: false, dirtyRoutes: false,
   pendingProviders: false, pendingRoutes: false, globalTesting: false, stats: {}, statsMode: null,
   statsShow: {tokens: true, requests: true}, statsDay: null,
-  autoUsage: {}, autoLast: {}};
+  autoUsage: {}, autoLast: {}, collapsed: new Set()};
 let idSeq = 0;
 function nextId(prefix){ return prefix + (++idSeq); }
 
@@ -1602,6 +1623,7 @@ function normalize(){
   state.providers = Object.keys(provs).map(name => {
     const p = provs[name] || {};
     return {name, base_url:p.base_url || '', wire:p.wire || 'anthropic',
+            disabled:!!p.disabled,
             keys:keyEntries(p), models:(p.available_models || []).slice(), orig:p};
   });
   const g = {routes: [], models: []};
@@ -1685,6 +1707,10 @@ function scheduleCanvasSave(){
 }
 
 /* ---------- rendering ---------- */
+function providerDisabled(name){
+  const p = state.providers.find(x => x.name === name);
+  return !!(p && p.disabled);
+}
 function providerRefs(name){
   const pats = new Set();
   const scan = r => {
@@ -1729,6 +1755,11 @@ function autoPick(routeId){
   }
   return ms[best].id;
 }
+function eyeIcon(open){
+  return open
+    ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3" fill="currentColor"/></svg>'
+    : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><line x1="3" y1="21" x2="21" y2="3"/></svg>';
+}
 function renderPalette(){
   const el = $('#palette-list');
   if (!state.providers.length){ el.innerHTML = '<p class="empty">还没有 provider，点下方 ＋ 添加。</p>'; return; }
@@ -1753,10 +1784,15 @@ function renderPalette(){
         }).join('')
       : '<div class="dim">未设置模型</div>';
     const metaTitle = `${p.base_url}\\n${mask(first.key)} · ${p.keys.length} 条 key`;
-    return `<div class="pgroup">
+    const collapsed = state.collapsed.has(p.name);
+    return `<div class="pgroup${p.disabled ? ' off' : ''}${collapsed ? ' collapsed' : ''}">
       <div class="pgroup-head">
         <span class="pgroup-name" title="${esc(p.name)}">${esc(p.name)}</span>
         <span class="pgroup-actions">
+          <button class="pmini" type="button" data-act="toggle-provider" data-provider="${i}"
+            title="${p.disabled ? '启用' : '禁用'} provider ${esc(p.name)}">${p.disabled ? '启用' : '禁用'}</button>
+          <button class="pmini eye-btn" type="button" data-act="toggle-collapse" data-provider="${i}"
+            title="${collapsed ? '展开' : '收起'} provider ${esc(p.name)}">${eyeIcon(!collapsed)}</button>
           <button class="pmini" type="button" data-act="test-all" data-provider="${i}"
             title="测试 ${esc(p.name)} 的全部模型"${allTesting || !p.models.length ? ' disabled' : ''}>${allTesting ? '…' : '测全部'}</button>
           <button class="pmini" type="button" data-act="edit" data-provider="${i}" title="编辑 provider">编辑</button>
@@ -1787,7 +1823,7 @@ function drawEdges(){
     const y2 = m.y + (mel ? mel.offsetHeight / 2 : 30);
     const d = edgePath({x1, y1, x2, y2});
     parts.push(`<g class="eg" data-mid="${m.id}"><path class="edge-hit" d="${d}"></path>` +
-      `<path class="edge${m.disabled ? ' off' : ''}" d="${d}"></path></g>`);
+      `<path class="edge${m.disabled || providerDisabled(m.provider) ? ' off' : ''}" d="${d}"></path></g>`);
   }
   g.innerHTML = parts.join('');
 }
@@ -1846,9 +1882,11 @@ function renderRoutes(){
           <span class="${res && !testing ? (res.upOk ? 'res-ok' : 'res-bad') : 'res-idle'}" title="${esc(upText)}">${esc(upText)}</span>
           <span class="${res && !testing ? (res.clientOk ? 'res-ok' : 'res-bad') : 'res-idle'}" title="${esc(clientText)}">${esc(clientText)}</span>
         </div>`;
+    const provOff = providerDisabled(m.provider);
     return `
-    <div class="cnode model${m.disabled ? ' off' : ''}" data-id="${m.id}" data-kind="model"
+    <div class="cnode model${m.disabled || provOff ? ' off' : ''}${provOff ? ' pdis' : ''}" data-id="${m.id}" data-kind="model"
          style="left:${m.x}px;top:${m.y}px">
+      <div class="pdis-line">${esc(m.provider)} · ${esc(m.model || '（未指定模型）')}</div>
       <div class="mhead">
         <div class="mname">${esc(m.model || '（未指定模型）')}</div>
         <button class="tiny" data-act="test-endpoint" data-id="${m.id}"${testing ? ' disabled' : ''}>测试</button>
@@ -2074,6 +2112,23 @@ document.addEventListener('click', e => {
   const act = b.dataset.act;
   if (act === 'edit') openModal(Number(b.dataset.provider));
   else if (act === 'del') delProvider(Number(b.dataset.provider));
+  else if (act === 'toggle-provider'){
+    const p = state.providers[Number(b.dataset.provider)];
+    if (p){
+      p.disabled = !p.disabled;
+      const entry = state.raw.providers[p.name];
+      if (entry){ if (p.disabled) entry.disabled = true; else delete entry.disabled; }
+      renderRoutes(); scheduleDraft('providers');
+    }
+  } else if (act === 'toggle-collapse'){
+    const p = state.providers[Number(b.dataset.provider)];
+    if (p){
+      if (state.collapsed.has(p.name)) state.collapsed.delete(p.name);
+      else state.collapsed.add(p.name);
+      api('/config/api/ui', {collapsed_providers: [...state.collapsed]});
+      renderPalette();
+    }
+  }
   else if (act === 'test-model'){
     const p = state.providers[Number(b.dataset.provider)];
     if (p) testOneModel(p.name, b.dataset.model);
@@ -2331,7 +2386,7 @@ $('#z-reset').onclick = () => { state.view = {pan: {x: 20, y: 20}, zoom: 1}; app
   sp.addEventListener('pointercancel', end);
 })();
 function modelCardHeight(m){
-  return 112;
+  return providerDisabled(m.provider) ? 30 : 112;
 }
 function packGraph(){
   const canvas = $('#canvas');
@@ -2694,7 +2749,7 @@ $('#f-save').onclick = async () => {
   if (models.length) entry.available_models = models; else delete entry.available_models;
   state.raw.providers = state.raw.providers || {};
   state.raw.providers[name] = entry;
-  const view = {name, base_url:base, wire, keys:keyEntries(entry), models, orig:entry};
+  const view = {name, base_url:base, wire, disabled:!!entry.disabled, keys:keyEntries(entry), models, orig:entry};
   if (editing === null) state.providers.push(view); else state.providers[editing] = view;
   $('#modal').close();
   renderAll(); scheduleDraft('providers');
@@ -2813,6 +2868,7 @@ function applyUi(ui){
     $('#palette').style.width = Math.min(max, Math.max(120, w)) + 'px';
   }
   savedCanvas = ui && ui.canvas ? ui.canvas : null;
+  state.collapsed = new Set(Array.isArray(ui && ui.collapsed_providers) ? ui.collapsed_providers : []);
   bgPrefs = {
     route_bg: validBgPref(ui && ui.route_bg, BG_DEFAULTS.route_bg),
     model_bg: validBgPref(ui && ui.model_bg, BG_DEFAULTS.model_bg),

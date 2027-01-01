@@ -222,6 +222,8 @@ async def messages(request: Request) -> JSONResponse:
         )
     except NoRouteMatchError as exc:
         return _error_json("not_found_error", str(exc), 503)
+    except NoTargetAvailableError as exc:
+        return _error_json("not_found_error", str(exc), 503)
     except ClientKeyForbiddenError as exc:
         return _error_json("permission_error", str(exc), 403)
 
@@ -293,6 +295,8 @@ async def responses(request: Request) -> JSONResponse:
             config, model_name, client_key=client_key
         )
     except NoRouteMatchError as exc:
+        return error_json(str(exc), 503, "not_found_error", "route_not_found")
+    except NoTargetAvailableError as exc:
         return error_json(str(exc), 503, "not_found_error", "route_not_found")
     except ClientKeyForbiddenError as exc:
         return error_json(str(exc), 403, "permission_error", "model_not_allowed")

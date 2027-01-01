@@ -21,7 +21,7 @@ from flexgate.config import (
 )
 from flexgate.migrate import read_raw_config
 from flexgate.proxy import _apply_pool_strategy, handle_pool_request
-from flexgate.router import NoTargetAvailableError, resolve_pool_targets
+from flexgate.router import NoTargetAvailableError, resolve, resolve_pool_targets
 from flexgate.server import create_app
 
 
@@ -75,6 +75,24 @@ class SchemaTests(unittest.TestCase):
             self.assertTrue(raw["routes"][0]["targets"][1]["disabled"])
             self.assertNotIn("strategy", raw["routes"][1])
 
+    def test_disabled_provider_round_trip(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "config.yaml")
+            db.save_raw(path, {
+                "config_version": 10,
+                "providers": {"p1": {
+                    "base_url": "https://p1.example",
+                    "api_keys": ["k1"],
+                    "available_models": ["m1"],
+                    "disabled": True,
+                }},
+                "routes": [],
+            })
+            cfg = load_config(path)
+            self.assertTrue(cfg.providers["p1"].disabled)
+            save_config(cfg, path)
+            self.assertTrue(read_raw_config(path)["providers"]["p1"]["disabled"])
+
     def test_invalid_strategy_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             path = _write_config(d, {"pattern": ".*", "provider": "p1", "strategy": "bogus"})
@@ -110,6 +128,24 @@ class DisabledTargetTests(unittest.TestCase):
         )
         with self.assertRaises(NoTargetAvailableError):
             resolve_pool_targets(cfg, route)
+
+    def test_disabled_provider_target_is_skipped(self):
+        cfg = self._config()
+        cfg.providers["p1"].disabled = True
+        route = RouteConfig(
+            pattern=re.compile("^claude-sonnet"),
+            provider_name="p1",
+            targets=[RouteTarget("p1", "m1"), RouteTarget("p2", "m3")],
+        )
+        targets = resolve_pool_targets(cfg, route)
+        self.assertEqual([(p.name, m) for p, m, _ in targets], [("p2", "m3")])
+
+    def test_disabled_provider_single_route_raises(self):
+        cfg = self._config()
+        cfg.providers["p1"].disabled = True
+        cfg.routes = [RouteConfig(pattern=re.compile(".*"), provider_name="p1", model="m1")]
+        with self.assertRaises(NoTargetAvailableError):
+            resolve(cfg, "claude-sonnet-4-6")
 
 
 class StrategyOrderTests(unittest.TestCase):

@@ -109,7 +109,7 @@ def _collect_targets(config: GatewayConfig) -> list[tuple[ProviderConfig, str | 
                 if t.disabled:
                     continue
                 provider = config.providers.get(t.provider_name)
-                if provider is None:
+                if provider is None or provider.disabled:
                     continue
                 model = t.model or provider.default_model
                 key = (t.provider_name, model)
@@ -119,7 +119,7 @@ def _collect_targets(config: GatewayConfig) -> list[tuple[ProviderConfig, str | 
                 targets.append((provider, model))
             continue
         provider = config.providers.get(route.provider_name)
-        if provider is None:
+        if provider is None or provider.disabled:
             continue
         model = route.model or provider.default_model
         key = (route.provider_name, model)
@@ -130,7 +130,7 @@ def _collect_targets(config: GatewayConfig) -> list[tuple[ProviderConfig, str | 
 
     covered = {name for name, _ in seen}
     for name, prov in config.providers.items():
-        if name not in covered:
+        if name not in covered and not prov.disabled:
             targets.append((prov, prov.default_model))
 
     return targets

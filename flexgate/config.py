@@ -139,6 +139,8 @@ class ProviderConfig:
     wire: str = "anthropic"
     scheduling: SchedulingConfig | None = None
     use_proxy: bool = False
+    # A disabled provider stays configured (and in place) but receives no traffic.
+    disabled: bool = False
 
     @property
     def default_model(self) -> str | None:
@@ -631,6 +633,9 @@ def parse_config_raw(raw: object, path: str = "<config>") -> GatewayConfig:
         use_proxy = prov.get("use_proxy", False)
         if not isinstance(use_proxy, bool):
             raise ValueError(f"Provider '{name}': 'use_proxy' must be a boolean")
+        disabled = prov.get("disabled", False)
+        if not isinstance(disabled, bool):
+            raise ValueError(f"Provider '{name}': 'disabled' must be a boolean")
         cfg.providers[name] = ProviderConfig(
             name=name,
             base_url=prov["base_url"].rstrip("/"),
@@ -639,6 +644,7 @@ def parse_config_raw(raw: object, path: str = "<config>") -> GatewayConfig:
             wire=wire,
             scheduling=_parse_scheduling(name, prov.get("scheduling")),
             use_proxy=use_proxy,
+            disabled=disabled,
         )
 
     cfg.routes = _parse_routes(raw.get("routes", []), cfg.providers)
@@ -800,6 +806,8 @@ def save_config(cfg: GatewayConfig, path: str | None = None) -> None:
             entry["wire"] = prov.wire
         if prov.use_proxy:
             entry["use_proxy"] = True
+        if prov.disabled:
+            entry["disabled"] = True
         if prov.scheduling is not None:
             entry["scheduling"] = _serialize_scheduling(prov.scheduling)
         data["providers"][name] = entry

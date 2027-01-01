@@ -16,7 +16,7 @@ class NoRouteMatchError(Exception):
 
 
 class NoTargetAvailableError(Exception):
-    """Every member of a matched pool route is disabled."""
+    """The route's only target/provider is disabled, or every pool member is."""
 
 
 class ClientKeyForbiddenError(Exception):
@@ -123,6 +123,10 @@ def resolve(
                     raise ClientKeyForbiddenError(
                         f"Client key '{client_key.label}' is not allowed to route model: {model}"
                     )
+                if not route.is_pool and provider.disabled:
+                    raise NoTargetAvailableError(
+                        f"Provider '{provider.name}' is disabled — enable it in the config UI"
+                    )
                 label = entry.name or f"{entry.start_minutes//60:02d}:{entry.start_minutes%60:02d}-{entry.end_minutes//60:02d}:{entry.end_minutes%60:02d}"
                 logger.debug("schedule [%s] matched for model %s", label, model)
                 return provider, model_override, label, route
@@ -141,6 +145,10 @@ def resolve(
         if not allowed:
             raise ClientKeyForbiddenError(
                 f"Client key '{client_key.label}' is not allowed to route model: {model}"
+            )
+        if not route.is_pool and provider.disabled:
+            raise NoTargetAvailableError(
+                f"Provider '{provider.name}' is disabled — enable it in the config UI"
             )
         return provider, model_override, "default", route
 
@@ -165,7 +173,7 @@ def resolve_pool_targets(
         if not _target_allowed(client_key, provider.name, model):
             continue
         allowed_any = True
-        if t.disabled:
+        if t.disabled or provider.disabled:
             continue
         targets.append((provider, model, t.weight))
     if client_key is not None and client_key.targets and not allowed_any:
